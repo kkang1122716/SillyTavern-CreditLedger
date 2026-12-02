@@ -1361,6 +1361,7 @@ function record(meta, usage, estimated) {
     if (S.entries.length > MAX_ENTRIES) S.entries.splice(0, S.entries.length - MAX_ENTRIES);
     save();
     if (w && lookup && w.auto !== false && pluginOk) scheduleRefresh(w, AUTO_DELAY_MS);
+    else if (w && lookup && pluginOk === false) entry.costSrc = 'nolookup';
     renderAll();
     if (w && !lookup && entry.cost) notifyWithdraw(w, entry.cost, [entry]);
     checkBudget();
@@ -1419,6 +1420,36 @@ async function loadSources(force = false) {
     return sourcesCache;
 }
 
+// A lookup wallet's request waits for the next balance lookup to learn its cost.
+// If that lookup can't happen (no plugin, lookup error, no balance API behind the
+// address), the request must not stay "checking…" forever.
+const PENDING_STALE_MS = 3 * 60 * 1000;
+
+/** Marks pending entries of w as "lookup didn't work" (all of them, or only those older than `olderThan`). */
+function settlePending(w, olderThan = 0) {
+    const cut = Date.now() - olderThan;
+    let n = 0;
+    for (const e of S.entries) {
+        if (e.w !== w.id || e.costSrc !== 'pending' || e.t > cut) continue;
+        e.costSrc = 'nolookup';
+        n++;
+    }
+    return n;
+}
+
+/** Re-prices this wallet's unresolved entries by tokens (after it became a token-priced wallet). */
+function repriceUnresolved(w) {
+    if (TYPES[w.type]?.lookup) return 0;
+    let n = 0;
+    for (const e of S.entries) {
+        if (e.w !== w.id || !['pending', 'nolookup', 'baseline'].includes(e.costSrc)) continue;
+        if (Number.isFinite(e.tokenCost)) { e.cost = chargeTokens(w, e.tokenCost, e.t); e.costSrc = 'tokens'; }
+        else { e.cost = null; e.costSrc = 'unpriced'; }
+        n++;
+    }
+    return n;
+}
+
 function scheduleRefresh(w, delay) {
     clearTimeout(refreshTimers.get(w.id));
     const last = w.real?.at || 0;
@@ -1431,6 +1462,7 @@ async function refreshBalance(walletId, manual) {
     if (!w || !TYPES[w.type]?.lookup || refreshing.has(w.id)) return;
     if (!pluginOk) {
         if (manual) toastr.warning('잔액 조회용 서버 플러그인이 설치되지 않았어요. 설치 안내를 확인해주세요.', '크레딧 장부');
+        if (settlePending(w)) { save(); renderAll(); }
         return;
     }
     refreshing.add(w.id);
@@ -1444,9 +1476,13 @@ async function refreshBalance(walletId, manual) {
         const r = await pluginFetch('/balance', { method: 'POST', body: JSON.stringify(body) });
         applyBalance(w, r);
         w.lastError = '';
+        // A cached (rate-limited) answer can't settle newer requests: look again once the gap has passed.
+        settlePending(w, PENDING_STALE_MS);
+        if (S.entries.some(e => e.w === w.id && e.costSrc === 'pending') && w.auto !== false) scheduleRefresh(w, AUTO_MIN_GAP_MS);
     } catch (e) {
         w.lastError = String(e.message || e).slice(0, 200);
         if (manual) toastr.error(w.lastError, `${w.name} 잔액 조회`);
+        settlePending(w);
     } finally {
         refreshing.delete(w.id);
         save();
@@ -1496,7 +1532,10 @@ function entryCostText(e, w) {
         case 'tokens': return `${fmt(e.cost, unit)}${e.est ? ' (추정)' : ''}`;
         case 'balance': return fmt(e.cost, unit);
         case 'group': return `${e.groupN}회 합계 ${fmt(e.groupCost, unit)}`;
-        case 'pending': return '잔액 확인 중…';
+        case 'pending':
+            if (Date.now() - e.t < PENDING_STALE_MS) return '잔액 확인 중…';
+            return w?.auto === false ? '잔액 조회 대기 (자동 조회 꺼짐)' : '잔액 확인 안 됨';
+        case 'nolookup': return Number.isFinite(e.tokenCost) ? `조회 안 됨 · 단가로 ≈${fmt(e.tokenCost, '$')}` : '조회 안 됨';
         case 'baseline': return '기준 잔액 기록';
         case 'unpriced': return '단가 미설정';
         default: return '—';
@@ -1947,6 +1986,16 @@ function cacheLine(w, unit) {
     return el('div', { class: `cl-sub cl-cache-sum${c.hits ? ' cl-cache-line' : ''}` }, parts.join(' · ') + ' ', helpBtn());
 }
 
+/** For a lookup wallet whose lookups don't work: explain and offer token pricing instead. */
+function stuckHint(w) {
+    if (!TYPES[w.type]?.lookup) return null;
+    const stuck = S.entries.filter(e => e.w === w.id && (e.costSrc === 'nolookup' || (e.costSrc === 'pending' && Date.now() - e.t >= PENDING_STALE_MS))).length;
+    if (!stuck && !w.lastError) return null;
+    return el('div', { class: 'cl-sub cl-warn-text' },
+        `${stuck ? `잔액을 못 받아서 금액을 모르는 기록 ${stuck}건. ` : ''}잔액 조회가 안 되는 주소(예: 프록시·다른 경로로 연결한 Vertex)라면 토큰 단가로 계산하는 지갑으로 바꾸세요. `,
+        el('button', { class: 'menu_button cl-mini', text: '단가로 계산하게 바꾸기', onclick: () => openEditor(w, { type: 'manual' }) }));
+}
+
 function renderWallets() {
     const box = document.getElementById('cl_wallets');
     if (!box) return;
@@ -1990,6 +2039,7 @@ function renderWallets() {
             period === 'today' || period === 'month' ? null : el('div', { class: 'cl-sub cl-period-spend', text: `${periodLabel()} 사용 ${fmt(periodSpend(w), unit)}` }),
             cacheLine(w, unit),
             w.lastError ? el('div', { class: 'cl-sub cl-warn-text', text: `⚠️ ${w.lastError}` }) : null,
+            stuckHint(w),
             el('div', { class: 'cl-row' },
                 TYPES[w.type]?.lookup ? el('button', {
                     class: 'menu_button', text: refreshing.has(w.id) ? '조회 중…' : '잔액 조회',
@@ -2354,7 +2404,7 @@ async function openEditor(existing, preset) {
     if (windowPopup) selectTab('wallets');
     const box = document.getElementById('cl_editor');
     if (!box) return;
-    const w = existing ? structuredClone(existing) : {
+    const w = existing ? { ...structuredClone(existing), ...(preset?.type ? { type: preset.type } : {}) } : {
         id: uid(), name: '', type: preset?.type || 'vertex', url: preset?.url || '', unit: '', auto: true, keyRef: null, secretId: '',
     };
     if (!existing && preset?.url) {
@@ -2491,6 +2541,7 @@ async function openEditor(existing, preset) {
             if (t === 'deepseek') out.secretId = dsSel.value || '';
             // Requests may have landed while the editor was open: keep the live counters.
             const live = S.wallets.find(x => x.id === out.id);
+            const wasLookup = !!(live && TYPES[live.type]?.lookup);
             if (live) { out.daily = live.daily; out.totalSpent = live.totalSpent; out.totalSince = live.totalSince; }
             if (resetTotal.checked) { out.totalSpent = 0; out.totalSince = Date.now(); }
             if (!Number.isFinite(out.totalSpent)) { out.totalSpent = 0; out.totalSince = Date.now(); }
@@ -2509,6 +2560,11 @@ async function openEditor(existing, preset) {
             if (i >= 0) S.wallets[i] = out; else S.wallets.push(out);
             // Past unassigned requests that belong here now get counted.
             claimEntries(out);
+            // Was waiting on balance lookups, now priced by tokens: price what never got a cost.
+            if (wasLookup && !TYPES[t].lookup) {
+                const n = repriceUnresolved(out);
+                if (n) toastr.info(`잔액을 못 받았던 기록 ${n}건을 단가표로 다시 계산했어요.`, '크레딧 장부');
+            }
             const dupe = S.wallets.find(x => x.id !== out.id && x.type === out.type && (TYPES[t].source ? true : hostOf(x.url) === hostOf(out.url)));
             if (dupe && TYPES[t].source) toastr.info(`같은 종류 지갑이 여러 개예요. 계정마다 나누려면 관리 창의 "연결 관리" 탭에서 키를 각 지갑에 묶어주세요.`, '크레딧 장부', { timeOut: 8000 });
             else if (dupe) toastr.info(`"${dupe.name}"과 같은 주소라, 기록은 먼저 만든 지갑으로 들어가요.`);
@@ -3246,6 +3302,8 @@ function mountPanel() {
 (function init() {
     try {
         S = settings();
+        // Requests left "checking…" by an earlier session will never get a lookup now.
+        for (const w of S.wallets) settlePending(w, PENDING_STALE_MS);
         installFetchHook();
         const { eventSource, event_types } = ctx();
         const start = () => {
