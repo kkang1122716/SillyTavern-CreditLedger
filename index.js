@@ -94,6 +94,13 @@ function settings() {
         s.prices = [...added, ...s.prices];
         s.pricesVersion = PRICES_VERSION;
     }
+    // 1.2.0: lifetime spend per wallet (the daily map only keeps ~2 months).
+    for (const w of s.wallets || []) {
+        if (Number.isFinite(w.totalSpent)) continue;
+        const days = Object.keys(w.daily || {}).sort();
+        w.totalSpent = Object.values(w.daily || {}).reduce((a, v) => a + (Number(v) || 0), 0);
+        w.totalSince = days.length ? new Date(`${days[0]}T00:00:00`).getTime() : Date.now();
+    }
     return s;
 }
 const save = () => ctx().saveSettingsDebounced();
@@ -199,6 +206,13 @@ const KEY_SLOTS = {
     api_key_makersuite: 'AI Studio 키',
     api_key_deepseek: 'DeepSeek 키',
 };
+// Extra slots tracked only for the "per key" view (labels and masked values only).
+const VIEW_KEY_SLOTS = {
+    api_key_custom: '사용자 지정(Custom) 키',
+    api_key_openai: 'OpenAI 키',
+    api_key_claude: 'Claude 키',
+    api_key_openrouter: 'OpenRouter 키',
+};
 let activeKeys = {};
 let keyInfo = {};
 
@@ -209,7 +223,7 @@ async function refreshActiveKeys() {
         const state = await res.json();
         const act = {};
         const info = {};
-        for (const slot of Object.keys(KEY_SLOTS)) {
+        for (const slot of [...Object.keys(KEY_SLOTS), ...Object.keys(VIEW_KEY_SLOTS)]) {
             for (const k of Array.isArray(state?.[slot]) ? state[slot] : []) {
                 info[k.id] = { slot, label: String(k.label || 'Key'), masked: String(k.value || ''), active: !!k.active };
                 if (k.active) act[slot] = k.id;
@@ -225,6 +239,10 @@ function keySlotFor(body) {
         case 'vertexai': return body.vertexai_auth_mode === 'full' ? 'vertexai_service_account_json' : 'api_key_vertexai';
         case 'makersuite': return 'api_key_makersuite';
         case 'deepseek': return 'api_key_deepseek';
+        case 'custom': return 'api_key_custom';
+        case 'openai': return 'api_key_openai';
+        case 'claude': return 'api_key_claude';
+        case 'openrouter': return 'api_key_openrouter';
         default: return '';
     }
 }
@@ -611,11 +629,48 @@ function remainingOf(w) {
     return { value: w.base.amount - (w.spentSinceBase || 0), kind: 'est' };
 }
 
+// What a wallet card shows in big: the balance, or the total spent so far.
+const DISPLAY_MODES = [
+    ['auto', '자동 (잔액을 모르면 누적 사용액)'],
+    ['balance', '남은 잔액'],
+    ['spent', '누적 사용액'],
+];
+
+/** Lifetime spend: the server's own counter for lookup wallets when it has one, else the ledger's. */
+function spentTotalOf(w) {
+    if (TYPES[w.type]?.lookup && Number.isFinite(w.real?.used)) return { value: w.real.used, kind: 'server', at: w.real.at };
+    return { value: Number.isFinite(w.totalSpent) ? w.totalSpent : 0, kind: 'ledger', since: w.totalSince || 0 };
+}
+
+function showsSpent(w) {
+    const m = w.display || 'auto';
+    if (m === 'spent') return true;
+    if (m === 'balance') return false;
+    return remainingOf(w).value === null;
+}
+
+function spentSinceText(tot) {
+    if (tot.kind === 'server') return '서버가 알려준 누적 사용';
+    return tot.since ? `장부 기준 · ${new Date(tot.since).toLocaleDateString()}부터` : '장부 기준';
+}
+
+function remainingText(w, long = false) {
+    const rem = remainingOf(w);
+    const unit = walletUnit(w);
+    if (rem.kind === 'real') return fmt(rem.value, unit);
+    if (rem.kind === 'est') return `~${fmt(rem.value, unit)}`;
+    if (rem.kind === 'unlimited') return long ? '무제한 키 (잔액 대신 사용액만 보여요)' : '무제한 키';
+    if (!long) return '잔액 미설정';
+    return TYPES[w.type]?.lookup ? '아직 조회 안 함' : '시작 잔액을 입력해주세요';
+}
+
 function addDaily(w, cost, t = Date.now()) {
     if (!Number.isFinite(cost) || cost <= 0) return;
     w.daily = w.daily || {};
     const k = dayKey(t);
     w.daily[k] = (w.daily[k] || 0) + cost;
+    w.totalSpent = (Number.isFinite(w.totalSpent) ? w.totalSpent : 0) + cost;
+    if (!w.totalSince) w.totalSince = t;
     const keys = Object.keys(w.daily).sort();
     while (keys.length > DAILY_KEEP_DAYS) delete w.daily[keys.shift()];
 }
@@ -1164,13 +1219,14 @@ function diagnosePrefix(meta) {
 
 function cacheDiagnosis(e) {
     const d = e.cd;
-    if (!d) return { head: '진단 정보가 없어요', lines: ['1.1.6 업데이트 전에 쌓인 기록이라 비교할 정보가 없어요.'] };
+    if (!d) return { code: 'none', head: '진단 정보가 없어요', lines: ['1.1.6 업데이트 전에 쌓인 기록이라 비교할 정보가 없어요.'] };
     const perChar = d.tot ? (e.in || 0) / d.tot : 0;
     const tok = (c) => Math.round(c * perChar);
     const hit = e.cached > 0;
     const lines = [];
     if (d.first) {
         return {
+            code: 'first',
             head: '비교할 앞 요청이 없었어요',
             lines: [
                 '최근 1시간 안에 같은 모델·같은 키로 보낸 요청이 (이 브라우저 탭에서는) 없었어요. 첫 요청은 캐시를 만들기만 하고, 적중은 다음 요청부터예요.',
@@ -1179,6 +1235,7 @@ function cacheDiagnosis(e) {
         };
     }
     let head;
+    let code;
     const preTok = tok(d.pre);
     const pct = d.tot ? Math.round(d.pre / d.tot * 100) : 0;
     const prevLabel = extLabel({ ext: d.px, gen: d.pg }) + (!d.px && GEN_TYPES[d.pg] ? ` · ${GEN_TYPES[d.pg]}` : '');
@@ -1186,17 +1243,21 @@ function cacheDiagnosis(e) {
     lines.push(`그 요청과 똑같은 앞부분: 약 ${fmtTok(preTok)} 토큰 (이번 프롬프트의 ${pct}%)`);
     const ago = (g) => g < 120 ? `${g}초` : `${Math.round(g / 60)}분`;
     if (hit) {
+        code = 'hit';
         head = `캐시가 걸렸어요 (입력의 ${Math.round(Math.min(e.cached, e.in) / e.in * 100)}%)`;
         if (e.cached < preTok * 0.7) lines.push('같은 앞부분보다 캐시된 양이 적어요. 버텍스는 앞부분을 일정 크기 단위로 끊어서 저장해서 조금 덜 잡히는 게 보통이에요.');
     } else if (d.dup && d.gap <= 120) {
+        code = 'dup';
         head = '똑같은 요청을 연달아 보냈어요';
         lines.push(`${ago(d.gap)} 전 요청과 내용이 글자 하나까지 같아요. 같은 요청에 두 번 돈을 낸 거예요.`);
         lines.push('확장이 같은 요청을 두 번 보내거나(버튼 두 번 누름, 자동 재시도, 두 확장이 같은 일을 함) 실패한 요청을 다시 보낸 경우일 수 있어요. 앞 요청 직후라 캐시도 못 썼을 거예요.');
     } else if (pct >= 90 && d.gap <= 20) {
+        code = 'simul';
         head = '앞 요청과 거의 동시에 보냈어요';
         lines.push(`앞부분은 같았지만 앞 요청이 겨우 ${d.gap}초 전이었어요. 버텍스는 요청을 다 처리한 뒤에야 캐시를 만들어서, 앞 요청이 끝나기 전이나 직후에 보낸 요청은 캐시를 못 써요.`);
         lines.push('채팅을 보내자마자 확장이 같은 내용으로 따로 요청을 보내는 경우에 자주 생겨요.');
     } else if (preTok < CACHE_MIN_TOK && pct < 60) {
+        code = 'early';
         head = '앞부분이 일찍 달라졌어요';
         lines.push(`${d.mi + 1}번째 메시지(${d.role || '?'})부터 내용이 달라져서, 그 뒤는 전부 새로 읽어야 했어요.`);
         if (d.other) {
@@ -1204,12 +1265,15 @@ function cacheDiagnosis(e) {
             if (d.k === 0) lines.push('최근 1시간 안에 같은 종류의 요청이 없었어요. 이 요청은 매번 처음부터 전부 읽고 있어요.');
         }
     } else if (preTok < CACHE_MIN_TOK) {
+        code = 'short';
         head = '프롬프트가 짧아요';
         lines.push(`캐시는 같은 앞부분이 일정 길이(모델마다 대략 1천~4천 토큰) 이상일 때만 걸려요. 이번엔 약 ${fmtTok(preTok)} 토큰이라 모자랐을 수 있어요.`);
     } else if (d.gap > 600) {
+        code = 'stale';
         head = '앞 요청과 시간 차이가 있었어요';
         lines.push(`앞부분은 같았지만 ${Math.round(d.gap / 60)}분이 지나서, 버텍스가 이미 잊었을 수 있어요.`);
     } else {
+        code = 'vendor';
         head = '앞부분은 같았는데 버텍스가 캐시를 쓰지 않았어요';
         lines.push('보내는 쪽에는 문제가 없어요. 암묵적 캐싱은 버텍스가 "될 때 해주는" 방식이라, 조건이 맞아도 가끔 안 걸려요.');
         if (d.gap > 20) lines.push('계속 이렇다면: 연결 지역(region)이 global이면 요청이 매번 다른 서버로 가서 덜 걸릴 수 있어요. 특정 지역(예: us-central1)으로 바꿔서 비교해보세요.');
@@ -1221,7 +1285,7 @@ function cacheDiagnosis(e) {
     if (!hit && ['swipe', 'regenerate'].includes(e.gen) && pct < 90) {
         lines.push('리롤은 원래 프롬프트가 거의 그대로라 캐시가 가장 잘 걸리는 경우예요. 그런데도 앞쪽이 달라졌다면 {{random}}·{{time}} 같은 매크로, 확률이 100%가 아닌 로어북 항목, 매번 다른 내용을 끼워 넣는 확장을 의심해보세요.');
     }
-    return { head, lines, snip: cacheSnips.get(e.id), splitAt: !hit && pct < 90 ? `${d.mi + 1}번째 메시지 (${d.role || '?'}) — 전체 ${d.n}개 중` : '' };
+    return { code, head, lines, snip: cacheSnips.get(e.id), splitAt: !hit && pct < 90 ? `${d.mi + 1}번째 메시지 (${d.role || '?'}) — 전체 ${d.n}개 중` : '' };
 }
 
 function showCacheDiagnosis(e) {
@@ -1272,6 +1336,8 @@ function record(meta, usage, estimated) {
     };
     if (meta.fp) entry.fp = meta.fp;
     if (meta.direct) entry.direct = true;
+    // Keep the key's name (label + masked tail only) so the per-key view still works after the key is deleted.
+    if (entry.keyId && keyInfo[entry.keyId]) entry.kl = keyName(entry.keyId);
     try {
         const dg = diagnosePrefix(meta);
         if (dg) {
@@ -1458,11 +1524,8 @@ function renderChip() {
         return;
     }
     chip.classList.toggle('cl-warn', e.costSrc === 'unpriced');
-    const rem = remainingOf(w);
-    const remText = rem.kind === 'real' ? fmt(rem.value, walletUnit(w))
-        : rem.kind === 'est' ? `~${fmt(rem.value, walletUnit(w))}`
-            : rem.kind === 'unlimited' ? '무제한 키' : '잔액 미설정';
-    chip.textContent = `💳 ${w.name} · 방금 ${entryCostText(e, w)} · 남은 ${remText}`;
+    const tail = showsSpent(w) ? `누적 ${fmt(spentTotalOf(w).value, walletUnit(w))}` : `남은 ${remainingText(w)}`;
+    chip.textContent = `💳 ${w.name} · 방금 ${entryCostText(e, w)} · ${tail}`;
 }
 
 // ------------------------------------------------------------ UI: drawer + window
@@ -1504,6 +1567,8 @@ const WINDOW_HTML = `
   <button class="menu_button cl-tab" data-tab="wallets">지갑</button>
   <button class="menu_button cl-tab" data-tab="links">연결 관리</button>
   <button class="menu_button cl-tab" data-tab="log">사용 기록</button>
+  <button class="menu_button cl-tab" data-tab="keys">키별 보기</button>
+  <button class="menu_button cl-tab" data-tab="cache">캐시 분석</button>
   <button class="menu_button cl-tab" data-tab="who">보낸 곳 찾기<span class="cl-who-count"></span></button>
   <button class="menu_button cl-tab" data-tab="prices">단가표</button>
   <button class="menu_button cl-tab" data-tab="diag">진단·설정</button>
@@ -1525,6 +1590,12 @@ const WINDOW_HTML = `
 </section>
 <section data-pane="log" hidden>
   <div id="cl_log"></div>
+</section>
+<section data-pane="keys" hidden>
+  <div id="cl_keys"></div>
+</section>
+<section data-pane="cache" hidden>
+  <div id="cl_cache"></div>
 </section>
 <section data-pane="who" hidden>
   <div id="cl_who"></div>
@@ -1673,6 +1744,8 @@ function selectTab(tab) {
     document.querySelectorAll('.cl-window [data-pane]').forEach(p => { p.hidden = p.dataset.pane !== tab; });
     document.querySelectorAll('.cl-window .cl-tab').forEach(b => b.classList.toggle('cl-tab-on', b.dataset.tab === tab));
     if (tab === 'prices') renderPrices();
+    if (tab === 'keys') refreshActiveKeys().then(renderKeys);
+    if (tab === 'cache') renderCacheLab();
     if (tab === 'links') refreshActiveKeys().then(renderLinks);
 }
 
@@ -1702,7 +1775,7 @@ function knownHosts() {
 }
 
 function newWalletOfType(type, name) {
-    const w = { id: uid(), name: name || TYPES[type].label, type, url: '', unit: TYPES[type].lookup ? '' : '$', auto: true, aliases: [], keys: [] };
+    const w = { id: uid(), name: name || TYPES[type].label, type, url: '', unit: TYPES[type].lookup ? '' : '$', auto: true, aliases: [], keys: [], totalSpent: 0, totalSince: Date.now() };
     S.wallets.push(w);
     return w;
 }
@@ -1738,7 +1811,7 @@ function renderLinks() {
         if (w) toastr.success(`"${w.name}" 지갑에 묶었어요.`, '크레딧 장부');
     };
 
-    const keyIds = Object.keys(keyInfo);
+    const keyIds = Object.keys(keyInfo).filter(id => KEY_SLOTS[keyInfo[id].slot]);
     box.append(el('h4', { text: '🔑 저장된 키' }));
     if (!keyIds.length) box.append(el('div', { class: 'cl-note', text: '실리태번에 저장된 Vertex·AI Studio·DeepSeek 키가 없어요.' }));
     for (const id of keyIds) {
@@ -1886,24 +1959,32 @@ function renderWallets() {
         const unit = walletUnit(w);
         const rem = remainingOf(w);
         const st = spendStats(w);
-        const remText = rem.kind === 'real' ? fmt(rem.value, unit)
-            : rem.kind === 'est' ? `~${fmt(rem.value, unit)}`
-                : rem.kind === 'unlimited' ? '무제한 키 (잔액 대신 사용액만 보여요)' : (TYPES[w.type]?.lookup ? '아직 조회 안 함' : '시작 잔액을 입력해주세요');
+        const spentMode = showsSpent(w);
+        const tot = spentTotalOf(w);
+        const bigText = spentMode ? `누적 ${fmt(tot.value, unit)}` : remainingText(w, true);
         const sub = [];
+        if (spentMode) {
+            sub.push(spentSinceText(tot));
+            if (rem.value !== null) sub.push(`남은 ${remainingText(w)}`);
+        } else if (tot.value > 0) {
+            sub.push(`누적 사용 ${fmt(tot.value, unit)}`);
+        }
         if (rem.kind === 'real') sub.push(`조회 ${timeAgo(rem.at)}`);
-        if (rem.kind === 'est') sub.push('추정치');
-        if (w.real?.unlimited && Number.isFinite(w.real.used)) sub.push(`누적 사용 ${fmt(w.real.used, unit)}`);
+        if (rem.kind === 'est' && !spentMode) sub.push('추정치');
         if (keyLinks(w).length) sub.push(`🔑 ${keyLinks(w).map(id => keyInfo[id]?.label || '지워진 키').join(', ')}`);
         if (aliasHosts(w).length) sub.push(`묶인 주소 ${aliasHosts(w).length}개`);
         if (TYPES[w.type]?.source && !keyLinks(w).length && S.wallets.some(x => x !== w && x.type === w.type)) sub.push('기본 지갑');
         if (!TYPES[w.type]?.lookup && calibFactor(w) !== 1) sub.push(`보정 ×${calibFactor(w).toFixed(2)}`);
         if (w.lastDelta) sub.push(`최근 변동 ${fmt(w.lastDelta.amount, unit)}${w.lastDelta.calls > 1 ? ` (${w.lastDelta.calls}회)` : ''}`);
 
+        const modeSel = el('select', { class: 'text_pole cl-cur cl-mode', title: '카드에 크게 보여줄 값' },
+            ...DISPLAY_MODES.map(([v, t]) => el('option', { value: v, text: `표시: ${t}`, selected: (w.display || 'auto') === v })));
+        modeSel.addEventListener('change', () => { w.display = modeSel.value; save(); renderAll(); });
         const card = el('div', { class: 'cl-card' },
             el('div', { class: 'cl-card-head' },
                 el('b', { text: w.name }),
                 el('span', { class: 'cl-type', text: TYPES[w.type]?.label || w.type })),
-            el('div', { class: 'cl-big', text: remText }),
+            el('div', { class: `cl-big${spentMode ? ' cl-big-spent' : ''}`, text: bigText }),
             sub.length ? el('div', { class: 'cl-sub', text: sub.join(' · ') }) : null,
             el('div', { class: 'cl-sub', text: `오늘 ${fmt(st.today, unit)} · 이번 달 ${fmt(st.month, unit)}` }),
             period === 'today' || period === 'month' ? null : el('div', { class: 'cl-sub cl-period-spend', text: `${periodLabel()} 사용 ${fmt(periodSpend(w), unit)}` }),
@@ -1915,7 +1996,8 @@ function renderWallets() {
                     disabled: refreshing.has(w.id), onclick: () => refreshBalance(w.id, true),
                 }) : el('button', { class: 'menu_button', text: '잔액 보정', onclick: () => calibrate(w) }),
                 el('button', { class: 'menu_button', text: '편집', onclick: () => openEditor(w) }),
-                el('button', { class: 'menu_button', text: '삭제', onclick: () => removeWallet(w) })),
+                el('button', { class: 'menu_button', text: '삭제', onclick: () => removeWallet(w) }),
+                modeSel),
         );
         box.append(card);
     }
@@ -2346,7 +2428,17 @@ async function openEditor(existing, preset) {
         el('span', { text: '화폐 단위 (콘솔에 보이는 잔액 기준)' }),
         el('div', { class: 'cl-row' }, curSel, unit, rateLabel, rate, rateSuffix),
         el('small', { text: '단가표는 달러 기준이라, 원·엔·위안이면 환율로 바꿔서 계산해요. 환율이 조금 틀려도 자동 보정이 맞춰가요.' }),
-        el('span', { text: '지금 남은 잔액 (콘솔에서 확인한 값)' }), startBal);
+        el('span', { text: '지금 남은 잔액 (콘솔에서 확인한 값)' }), startBal,
+        el('small', { text: '잔액을 모르면 비워두세요. 아래 "카드에 보여줄 값"이 자동이면 누적 사용액으로 보여줘요.' }));
+    const display = el('select', { class: 'text_pole' },
+        ...DISPLAY_MODES.map(([v, t]) => el('option', { value: v, text: t, selected: (w.display || 'auto') === v })));
+    const resetTotal = el('input', { type: 'checkbox' });
+    const totNow = existing ? spentTotalOf(existing) : null;
+    const rowDisplay = el('div', { class: 'cl-field' },
+        el('span', { text: '카드에 크게 보여줄 값' }), display,
+        el('small', { text: '누적 사용액은 이 지갑으로 계산된 금액을 모두 더한 값이에요 (프록시는 서버가 알려주는 누적 사용액이 있으면 그걸 써요).' }),
+        existing && totNow?.kind === 'ledger' ? el('label', { class: 'checkbox_label' }, resetTotal,
+            el('span', { text: `누적 사용액을 0부터 다시 세기 (지금 ${fmt(totNow.value, walletUnit(existing))})` })) : null);
     syncCur(false);
     const rowAuto = el('label', { class: 'checkbox_label' }, auto, el('span', { text: '답장 후 자동으로 잔액 조회 (같은 지갑은 1분에 최대 1번)' }));
     const rowAlias = el('label', { class: 'cl-field' },
@@ -2377,6 +2469,7 @@ async function openEditor(existing, preset) {
                 unit: TYPES[t].lookup ? (w.unit || '') : (curSel.value === 'custom' ? unit.value.trim().slice(0, 4) : curSel.value),
                 rate: TYPES[t].lookup ? undefined : (curSel.value === '$' ? 1 : Number(rate.value)),
                 auto: auto.checked,
+                display: display.value,
                 aliases: aliases.value.split(/\s+/).map(s => s.trim()).filter(Boolean),
             };
             if (!TYPES[t].lookup) {
@@ -2396,6 +2489,11 @@ async function openEditor(existing, preset) {
                 out.keyRef = v.startsWith('custom:') ? { slot: 'custom', id: v.slice(7) } : v.startsWith('proxy:') ? { slot: 'proxy', name: v.slice(6) } : null;
             }
             if (t === 'deepseek') out.secretId = dsSel.value || '';
+            // Requests may have landed while the editor was open: keep the live counters.
+            const live = S.wallets.find(x => x.id === out.id);
+            if (live) { out.daily = live.daily; out.totalSpent = live.totalSpent; out.totalSince = live.totalSince; }
+            if (resetTotal.checked) { out.totalSpent = 0; out.totalSince = Date.now(); }
+            if (!Number.isFinite(out.totalSpent)) { out.totalSpent = 0; out.totalSince = Date.now(); }
             if (!TYPES[t].lookup) {
                 const n = Number(startBal.value);
                 if (startBal.value !== '' && Number.isFinite(n) && n !== existing?.base?.amount) {
@@ -2426,7 +2524,7 @@ async function openEditor(existing, preset) {
         el('b', { text: existing ? '지갑 편집' : '새 지갑' }),
         el('label', { class: 'cl-field' }, el('span', { text: '이름' }), name),
         el('label', { class: 'cl-field' }, el('span', { text: '종류' }), type),
-        rowUrl, rowKey, rowDs, rowBal, rowAuto, rowAlias, noPlugin,
+        rowUrl, rowKey, rowDs, rowBal, rowDisplay, rowAuto, rowAlias, noPlugin,
         el('div', { class: 'cl-row' }, saveBtn, cancel),
     );
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -2797,6 +2895,268 @@ function renderLog() {
         el('div', { class: 'cl-note', text: `≈ 표시는 응답에 토큰 수가 없어서 실리태번 토큰 계산기로 추정한 값이에요 (생각 토큰은 빠져요).${more}` }),
         el('div', { class: 'cl-note' }, '캐시: 🟢 = 입력 중 캐시로 읽힌 비율, ⚪ = 안 걸림, ? = 알 수 없음. ', helpBtn('캐시 설명 보기')));
 }
+// ------------------------------------------------------------ per-key view
+
+const SRC_NAMES = { vertexai: 'Vertex', makersuite: 'AI Studio', deepseek: 'DeepSeek', custom: '사용자 지정', openai: 'OpenAI', claude: 'Claude', openrouter: 'OpenRouter', textgen: '텍스트 생성', direct: '외부 직접 호출' };
+
+function keyGroupOf(e) {
+    if (e.keyId) {
+        const k = keyInfo[e.keyId];
+        return {
+            id: `key:${e.keyId}`,
+            label: k ? keyName(e.keyId) : (e.kl ? `${e.kl} · 지워짐` : '지워진 키'),
+            kind: (k && (KEY_SLOTS[k.slot] || VIEW_KEY_SLOTS[k.slot])) || `${SRC_NAMES[e.src] || e.src} 키`,
+            active: !!k?.active,
+        };
+    }
+    if (e.host) {
+        const w = S.wallets.find(x => x.id === e.w);
+        const preset = w?.keyRef?.slot === 'proxy' ? ` · 프리셋 "${w.keyRef.name}"` : '';
+        return { id: `host:${e.host}`, label: maskHost(e.host), kind: (e.direct ? '외부 직접 호출 주소' : '프록시·우회 주소 (그 주소에 넣은 키)') + preset };
+    }
+    return { id: `src:${e.src}`, label: `${SRC_NAMES[e.src] || e.src || '?'} — 어떤 키인지 모름`, kind: '키 기록이 없는 요청 (1.2.0 전 기록 등)' };
+}
+
+function pctText(hits, n) {
+    return n ? `${Math.round(hits / n * 100)}% (${hits}/${n}회)` : '—';
+}
+
+function tokenRateText(c) {
+    if (!c.n) return c.unknown ? '알 수 없음 (≈ 기록만)' : '—';
+    return `${Math.round(c.rate * 100)}% · 적중 ${c.hits}/${c.n}회`;
+}
+
+function smallTable(heads, rows) {
+    return el('div', { class: 'cl-scroll cl-scroll-sm' }, el('table', { class: 'cl-table' },
+        el('tr', {}, ...heads.map(h => el('th', { text: h }))),
+        ...rows.map(r => el('tr', {}, ...r.map((c, i) => el('td', { text: String(c), class: i === 0 ? 'cl-model' : '' }))))));
+}
+
+/** Groups entries with a key function and returns rows sorted by count. */
+function groupEntries(entries, keyFn) {
+    const m = new Map();
+    for (const e of entries) {
+        const k = keyFn(e);
+        if (!m.has(k)) m.set(k, []);
+        m.get(k).push(e);
+    }
+    return [...m.entries()].sort((a, b) => b[1].length - a[1].length);
+}
+
+function renderKeys() {
+    const box = document.getElementById('cl_keys');
+    if (!box) return;
+    box.replaceChildren(
+        el('div', { class: 'cl-card' }, periodBar(renderKeys)),
+        el('div', { class: 'cl-note', text: '요청을 보낼 때 쓴 API 키별로 모아봐요. 키 값은 저장하지 않고 이름과 끝 몇 글자만 보여요. 프록시·워커처럼 실리태번이 키를 따로 고르지 않는 연결은 주소별로 묶여요.' }));
+    const entries = periodEntries();
+    if (!entries.length) { box.append(el('div', { class: 'cl-note', text: `${periodLabel()} 기록이 없어요.` })); return; }
+
+    const groups = new Map();
+    for (const e of entries) {
+        const g = keyGroupOf(e);
+        if (!groups.has(g.id)) groups.set(g.id, { ...g, list: [] });
+        groups.get(g.id).list.push(e);
+    }
+    const list = [...groups.values()].sort((a, b) => b.list.length - a.list.length);
+    for (const g of list) {
+        const wallets = [...new Set(g.list.map(e => S.wallets.find(x => x.id === e.w)?.name || '지갑 없음'))];
+        const c = cacheStats(g.list);
+        const inTok = g.list.reduce((a, e) => a + (e.in || 0), 0);
+        const outTok = g.list.reduce((a, e) => a + (e.out || 0) + (e.think || 0), 0);
+        const last = Math.max(...g.list.map(e => e.t));
+        const byModel = groupEntries(g.list, e => e.model || '?').map(([m, l]) => [m, l.length, sumText(sumByUnit(l)).split(' — ')[0], tokenRateText(cacheStats(l))]);
+        const byOrigin = groupEntries(g.list, e => extLabel(e)).map(([o, l]) => [o, l.length, sumText(sumByUnit(l)).split(' — ')[0]]);
+        box.append(el('div', { class: 'cl-card' },
+            el('div', { class: 'cl-card-head' },
+                el('b', { text: `🔑 ${g.label}` }),
+                el('span', { class: 'cl-type', text: g.kind + (g.active ? ' · 지금 사용 중' : '') })),
+            el('div', { class: 'cl-big cl-big-sm', text: sumText(sumByUnit(g.list)) }),
+            el('div', { class: 'cl-sub', text: `지갑: ${wallets.join(', ')} · 마지막 사용 ${timeAgo(last)}` }),
+            el('div', { class: 'cl-sub', text: `토큰 입력 ${fmtTok(inTok)} / 출력 ${fmtTok(outTok)} · 캐시 ${tokenRateText(c)}` }),
+            el('details', {},
+                el('summary', { text: '모델별 · 사용처별 자세히' }),
+                smallTable(['모델', '횟수', '합계', '캐시'], byModel),
+                smallTable(['사용처', '횟수', '합계'], byOrigin))));
+    }
+}
+
+// ------------------------------------------------------------ cache lab
+
+const MISS_LABELS = {
+    first: '비교할 앞 요청 없음 (첫 요청·새로고침 직후)',
+    early: '앞부분이 일찍 달라짐 (다른 작업·앞쪽이 바뀜)',
+    dup: '똑같은 요청을 연달아 보냄',
+    simul: '앞 요청과 거의 동시에 보냄',
+    short: '프롬프트가 짧음',
+    stale: '앞 요청과 10분 넘게 차이남',
+    vendor: '조건은 맞았는데 안 걸림 (서버 사정)',
+    none: '진단 정보 없음 (1.1.6 전 기록)',
+};
+
+const GAP_BUCKETS = [
+    [20, '20초 이하'], [60, '20초~1분'], [300, '1~5분'], [600, '5~10분'], [1800, '10~30분'], [Infinity, '30분 넘게'],
+];
+const SIZE_BUCKETS = [
+    [4000, '4천 토큰 미만'], [16000, '4천~1.6만'], [64000, '1.6만~6.4만'], [200000, '6.4만~20만'], [Infinity, '20만 넘게'],
+];
+
+/** For a miss: what it would have cost less if the shared prefix had been read from the cache (wallet unit). */
+function missedSaving(e) {
+    const d = e.cd;
+    if (e.est || e.cached > 0 || !d || d.first || !d.tot || !(e.in > 0)) return 0;
+    const v = entryValue(e);
+    if (v === null) return 0;
+    const preTok = Math.min(e.in, Math.round(d.pre * e.in / d.tot));
+    if (preTok < CACHE_MIN_TOK) return 0;
+    const paid = costFromTokens(e.model, e, e.t);
+    const could = costFromTokens(e.model, { ...e, cached: preTok }, e.t);
+    if (!(paid > 0) || !(could < paid)) return 0;
+    return v * (1 - could / paid);
+}
+
+function unitSum(entries, fn) {
+    const m = new Map();
+    for (const e of entries) {
+        const x = fn(e);
+        if (!x) continue;
+        const w = S.wallets.find(y => y.id === e.w);
+        const u = w ? walletUnit(w) : '$';
+        m.set(u, (m.get(u) || 0) + x);
+    }
+    return m.size ? [...m.entries()].map(([u, v]) => fmt(v, u)).join(' · ') : '없음';
+}
+
+function cacheRow(label, list) {
+    const exact = list.filter(e => !e.est && e.in > 0);
+    const c = cacheStats(list);
+    return [label, exact.length, pctText(c.hits, c.n), c.n ? `${Math.round(c.rate * 100)}%` : '—', unitSum(exact, cacheSaving)];
+}
+
+function cacheTips(exact, all, misses) {
+    const tips = [];
+    const est = all.length - exact.length;
+    if (all.length && est / all.length > 0.3) tips.push(`기록의 ${Math.round(est / all.length * 100)}%가 ≈ 추정이라 캐시를 확인할 수 없어요. 스트리밍을 켜면 정확해져요.`);
+    const count = (code) => misses.filter(e => cacheDiagnosis(e).code === code).length;
+    const n = misses.length;
+    if (n >= 5) {
+        if (count('early') / n > 0.4) tips.push('안 걸린 요청 대부분이 "앞부분이 일찍 달라짐"이에요. 프롬프트 앞쪽의 {{time}}·{{random}} 매크로, 확률 로어북, 앞쪽에 끼워지는 요약·작가 노트를 뒤로 옮겨보세요. 확장 요청이 많다면 확장끼리는 원래 캐시를 나눠 쓰지 못해요.');
+        if (count('stale') / n > 0.3) tips.push('오래 쉬었다 보낸 요청이 많아요. 아래 "앞 요청과의 간격별" 표에서 몇 분까지 잘 걸리는지 확인해보세요.');
+        if (count('simul') + count('dup') >= 3) tips.push('채팅과 거의 동시에 나가거나 똑같이 반복된 요청이 있어요. 답장 직후 자동으로 도는 확장(요약·표정 등)을 확인해보세요.');
+        if (count('vendor') / n > 0.4) tips.push('보내는 쪽 조건은 맞는데 서버가 캐시를 안 쓴 경우가 많아요. Vertex 지역이 global이면 특정 지역(예: us-central1)으로 바꿔 비교해보세요.');
+    }
+    if (!tips.length) tips.push(exact.length < 10 ? '아직 기록이 적어요. 채팅을 더 하면 분석이 정확해져요.' : '특별히 눈에 띄는 문제는 없어요 👍');
+    return tips;
+}
+
+function downloadCacheCsv(entries) {
+    const head = ['time', 'wallet', 'key', 'origin', 'gen', 'model', 'in', 'cached', 'out', 'think', 'estimated', 'cost', 'reason', 'gap_sec', 'same_prefix_pct', 'messages'];
+    const q = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const rows = entries.map(e => {
+        const d = e.cd || {};
+        return [
+            new Date(e.t).toISOString(), S.wallets.find(x => x.id === e.w)?.name || '', keyGroupOf(e).label, extLabel(e), e.gen, e.model,
+            e.in, e.cached, e.out, e.think || 0, e.est ? 1 : 0, entryValue(e) ?? '',
+            e.est ? '' : cacheDiagnosis(e).code, d.gap ?? '', d.tot && !d.first ? Math.round(d.pre / d.tot * 100) : '', d.n ?? '',
+        ].map(q).join(',');
+    });
+    const blob = new Blob(['﻿' + [head.join(','), ...rows].join('\n')], { type: 'text/csv' });
+    const a = el('a', { href: URL.createObjectURL(blob), download: `credit-ledger-cache-${dayKey()}.csv` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function renderCacheLab() {
+    const box = document.getElementById('cl_cache');
+    if (!box) return;
+    const all = periodEntries();
+    const exact = all.filter(e => !e.est && e.in > 0);
+    const hits = exact.filter(e => e.cached > 0);
+    const misses = exact.filter(e => !(e.cached > 0));
+    const c = cacheStats(all);
+    box.replaceChildren(
+        el('div', { class: 'cl-card' }, periodBar(renderCacheLab)),
+        el('div', { class: 'cl-note' }, 'AI를 부르지 않고, 이미 쌓인 사용 기록만으로 캐시가 언제 걸리고 왜 안 걸리는지 모아 보여줘요. 프롬프트 내용은 저장하지 않아요. ', helpBtn('캐시란?')));
+    if (!exact.length) {
+        box.append(el('div', { class: 'cl-note', text: all.length ? `${periodLabel()} 기록 ${all.length}건이 모두 ≈ 추정이라 캐시를 알 수 없어요. 스트리밍을 켜고 보내면 모이기 시작해요.` : `${periodLabel()} 기록이 없어요.` }));
+        return;
+    }
+
+    box.append(el('div', { class: 'cl-card' },
+        el('b', { text: '요약' }),
+        el('div', { class: 'cl-big cl-big-sm', text: `입력의 ${Math.round(c.rate * 100)}%를 캐시로 읽었어요` }),
+        el('div', { class: 'cl-sub', text: `적중 ${pctText(hits.length, exact.length)}${c.unknown ? ` · ≈ 추정 ${c.unknown}건은 제외` : ''}` }),
+        el('div', { class: 'cl-sub', text: `캐시로 아낀 금액: ${unitSum(exact, cacheSaving)}` }),
+        el('div', { class: 'cl-sub', text: `캐시가 걸렸다면 더 아낄 수 있었던 금액 (추정): ${unitSum(misses, missedSaving)}` })));
+
+    const tips = cacheTips(exact, all, misses);
+    box.append(el('div', { class: 'cl-card' }, el('b', { text: '💡 살펴볼 점' }), el('ul', { class: 'cl-tips' }, ...tips.map(t => el('li', { text: t })))));
+
+    // Miss reasons
+    const reasons = groupEntries(misses, e => cacheDiagnosis(e).code);
+    box.append(el('div', { class: 'cl-card' },
+        el('b', { text: `안 걸린 이유 (${misses.length}건)` }),
+        reasons.length ? smallTable(['이유', '횟수', '비율', '놓친 금액'],
+            reasons.map(([code, l]) => [MISS_LABELS[code] || code, l.length, `${Math.round(l.length / misses.length * 100)}%`, unitSum(l, missedSaving)]))
+            : el('div', { class: 'cl-note', text: '모두 캐시가 걸렸어요 👍' }),
+        el('div', { class: 'cl-note', text: '사용 기록 탭의 "⚪ 왜?"와 같은 기준으로 나눴어요. "놓친 금액"은 앞 요청과 똑같았던 앞부분이 캐시로 읽혔다면 덜 냈을 금액의 추정치예요.' })));
+
+    // Gap to the closest previous request
+    const withGap = exact.filter(e => e.cd && !e.cd.first && Number.isFinite(e.cd.gap));
+    const gapRows = [];
+    let lo = 0;
+    for (const [hi, label] of GAP_BUCKETS) {
+        const l = withGap.filter(e => (e.cd.gap > lo || (lo === 0 && e.cd.gap === 0)) && e.cd.gap <= hi);
+        if (l.length) gapRows.push(cacheRow(label, l));
+        lo = hi;
+    }
+    box.append(el('div', { class: 'cl-card' },
+        el('b', { text: '앞 요청과의 간격별 적중률' }),
+        gapRows.length ? smallTable(['간격', '횟수', '적중', '토큰 적중률', '아낀 금액'], gapRows) : el('div', { class: 'cl-note', text: '간격 정보가 있는 기록이 아직 없어요.' }),
+        el('div', { class: 'cl-note', text: '가장 비슷했던 앞 요청과 몇 초 차이였는지로 나눴어요. 간격이 길어지면서 적중률이 뚝 떨어지는 지점이 대략 캐시가 유지되는 시간이에요. (이 브라우저 탭 기준, 새로고침하면 비교가 새로 시작돼요)' })));
+
+    const sizeRows = [];
+    lo = 0;
+    for (const [hi, label] of SIZE_BUCKETS) {
+        const l = exact.filter(e => e.in >= lo && e.in < hi);
+        if (l.length) sizeRows.push(cacheRow(label, l));
+        lo = hi;
+    }
+    const table = (title, heads, rows, note) => el('div', { class: 'cl-card' }, el('b', { text: title }), smallTable(heads, rows), note ? el('div', { class: 'cl-note', text: note }) : null);
+    const heads = ['', '횟수', '적중', '토큰 적중률', '아낀 금액'];
+    box.append(
+        table('사용처별', ['사용처', ...heads.slice(1)], groupEntries(exact, e => extLabel(e)).map(([k, l]) => cacheRow(k, l)), '확장 요청은 보통 확장 지시문이 맨 앞이라 본 채팅과 캐시를 나눠 쓰지 못해요. 같은 확장끼리는 나눠 써요.'),
+        table('생성 종류별', ['종류', ...heads.slice(1)], groupEntries(exact, e => GEN_TYPES[e.gen] || '알 수 없음').map(([k, l]) => cacheRow(k, l))),
+        table('모델별', ['모델', ...heads.slice(1)], groupEntries(exact, e => e.model || '?').map(([k, l]) => cacheRow(k, l))),
+        table('키별', ['키', ...heads.slice(1)], groupEntries(exact, e => keyGroupOf(e).label).map(([k, l]) => cacheRow(k, l))),
+        table('입력 크기별', ['입력', ...heads.slice(1)], sizeRows, '너무 짧은 프롬프트(모델마다 대략 1천~4천 토큰 미만)는 캐시가 걸리지 않아요.'));
+
+    // Costliest misses
+    const top = misses.map(e => ({ e, m: missedSaving(e) })).filter(x => x.m > 0).sort((a, b) => b.m - a.m).slice(0, 10);
+    if (top.length) {
+        const tbl = el('table', { class: 'cl-table' },
+            el('tr', {}, ...['시간', '사용처', '모델', '입력', '놓친 금액', ''].map(h => el('th', { text: h }))));
+        for (const { e, m } of top) {
+            const w = S.wallets.find(x => x.id === e.w);
+            tbl.append(el('tr', {},
+                el('td', { text: fmtWhen(e.t), class: 'cl-nowrap' }),
+                el('td', { text: extLabel(e) }),
+                el('td', { text: e.model, class: 'cl-model' }),
+                el('td', { text: fmtTok(e.in) }),
+                el('td', { text: fmt(m, w ? walletUnit(w) : '$') }),
+                el('td', {}, el('button', { type: 'button', class: 'cl-cache cl-cache-miss cl-cache-btn', text: '⚪ 왜?', onclick: () => showCacheDiagnosis(e) }))));
+        }
+        box.append(el('div', { class: 'cl-card' }, el('b', { text: '가장 아까운 캐시 미스' }), el('div', { class: 'cl-scroll' }, tbl)));
+    }
+
+    box.append(el('div', { class: 'cl-card' },
+        el('b', { text: '모은 정보 내보내기' }),
+        el('div', { class: 'cl-note', text: '고른 기간의 기록을 CSV(엑셀로 열 수 있음)로 저장해요. 토큰 수·캐시 양·안 걸린 이유·간격만 들어가고, 프롬프트 내용이나 키 값은 들어가지 않아요.' }),
+        el('div', { class: 'cl-row' }, el('button', { class: 'menu_button', text: '📥 CSV로 저장', onclick: () => downloadCacheCsv(all) }))));
+}
+
 function renderPrices() {
     const box = document.getElementById('cl_prices');
     if (!box) return;
@@ -2850,6 +3210,9 @@ function renderAll() {
         renderWho();
         renderDiag();
         renderBudget();
+        // Heavier views: only while their tab is open.
+        if (windowPopup && currentTab === 'keys') renderKeys();
+        if (windowPopup && currentTab === 'cache') renderCacheLab();
     } catch (e) {
         console.warn('[credit-ledger] render failed', e);
     }

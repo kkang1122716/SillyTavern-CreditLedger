@@ -137,3 +137,11 @@
 .cl-root .cl-cache-miss.cl-cache-btn { color: var(--cl-accent); text-decoration: underline; text-underline-offset: 2px; }
 .cl-help .cl-diff { font-size: 0.88em; border: 1px solid var(--cl-line); border-radius: 8px; padding: 8px 10px; margin: 6px 0; word-break: break-all; }
 .cl-help .cl-diff > div { margin: 3px 0; }
+
+/* 1.2.0: spent mode, per-key view, cache lab */
+.cl-root .cl-big.cl-big-spent { color: var(--cl-accent); }
+.cl-root .cl-big.cl-big-sm { font-size: 1.15em; }
+.cl-root .cl-mode { font-size: 0.8em; padding: 2px 4px; margin-left: auto; max-width: 100%; }
+.cl-root .cl-scroll.cl-scroll-sm .cl-table { min-width: 420px; }
+.cl-root details > summary { cursor: pointer; font-size: 0.85em; opacity: 0.8; margin-top: 6px; }
+.cl-root .cl-tips { margin: 4px 0 0; padding-left: 1.2em; font-size: 0.88em; line-height: 1.55; }
