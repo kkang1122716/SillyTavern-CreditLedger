@@ -50,6 +50,7 @@ const defaultSettings = Object.freeze({
     showChip: true,
     notify: true,
     autoCalib: true,
+    countCancelled: true,
     showChat: true,
     showExt: true,
     showGen: true,
@@ -605,6 +606,7 @@ function originText(e, opts = S) {
     if (opts.showChat && e.chat) parts.push(`💬 ${e.chat}`);
     if (opts.showExt) parts.push(extLabel(e));
     if (opts.showGen && e.gen) parts.push(e.direct ? '🌐 외부 API 직접 호출' : (GEN_TYPES[e.gen] || e.gen));
+    if (e.cancel) parts.push(e.cancel === 'early' ? '⛔ 답 오기 전 취소' : '⛔ 중간에 멈춤');
     if (opts.showModel && e.model) parts.push(e.model);
     return parts.join(' · ');
 }
@@ -894,6 +896,7 @@ async function handleResponse(meta, res) {
             if (buf) onLine(buf.trim());
         } catch {
             // Stopped mid-stream — whatever usage we saw is still useful.
+            meta.cancel = 'mid';
         }
     } else {
         let j = null;
@@ -915,6 +918,14 @@ async function handleResponse(meta, res) {
         estimated = true;
     }
     record(meta, usage, estimated);
+}
+
+/** A request cancelled before any reply: Google may still bill the prompt it already read. */
+async function handleCancelled(meta) {
+    if (meta.origin?.genRef) meta.origin.genRef.used = true;
+    meta.cancel = 'early';
+    const usage = await estimateUsage(meta, '');
+    record(meta, usage, true);
 }
 
 /** Correction multiplier learned from the user's balance corrections. */
@@ -1334,6 +1345,9 @@ function record(meta, usage, estimated) {
         costSrc: lookup ? 'pending' : (tokenCost === null ? 'unpriced' : 'tokens'),
         tokenCost,
     };
+    if (meta.cancel) entry.cancel = meta.cancel;
+    const skipCharge = meta.cancel === 'early' && !S.countCancelled;
+    if (skipCharge && entry.costSrc === 'tokens') { entry.cost = 0; entry.costSrc = 'cancelled'; }
     if (meta.fp) entry.fp = meta.fp;
     if (meta.direct) entry.direct = true;
     // Keep the key's name (label + masked tail only) so the per-key view still works after the key is deleted.
@@ -1349,7 +1363,7 @@ function record(meta, usage, estimated) {
         const rule = findRule(entry.gen, entry.model, meta.fp);
         if (rule) { entry.ext = rule.ext; entry.extBy = 'rule'; rule.hits = (rule.hits || 0) + 1; rule.last = now; }
     }
-    if (w && !lookup && tokenCost !== null) {
+    if (w && !lookup && tokenCost !== null && !skipCharge) {
         entry.cost = chargeTokens(w, tokenCost, now);
         if (entry.est) w.estApprox = (w.estApprox || 0) + 1;
     }
@@ -1388,7 +1402,11 @@ function installFetchHook() {
         if (meta) {
             p.then(res => {
                 try { handleResponse(meta, res.clone()).catch(() => {}); } catch { /* ignore */ }
-            }, () => {});
+            }, (err) => {
+                // Stopped before the first byte came back (often while the model was still thinking).
+                const aborted = err?.name === 'AbortError' || init?.signal?.aborted;
+                if (aborted) handleCancelled(meta).catch(() => {});
+            });
         }
         return p;
     };
@@ -1530,6 +1548,7 @@ function entryCostText(e, w) {
     const unit = w ? walletUnit(w) : '$';
     switch (e.costSrc) {
         case 'tokens': return `${fmt(e.cost, unit)}${e.est ? ' (추정)' : ''}`;
+        case 'cancelled': return `${fmt((e.tokenCost || 0) * (w ? rateOf(w) : 1), unit)} (잔액 미반영)`;
         case 'balance': return fmt(e.cost, unit);
         case 'group': return `${e.groupN}회 합계 ${fmt(e.groupCost, unit)}`;
         case 'pending':
@@ -1657,6 +1676,7 @@ const WINDOW_HTML = `
     <label class="checkbox_label"><input class="cl-opt" data-opt="notify" type="checkbox"> 출금 알림 (채팅마다 차감 금액 알림)</label>
     ${ORIGIN_OPTS_HTML}
     <label class="checkbox_label"><input class="cl-opt" data-opt="autoCalib" type="checkbox"> 자동 보정</label>
+    <label class="checkbox_label"><input class="cl-opt" data-opt="countCancelled" type="checkbox"> 답이 오기 전에 취소한 요청도 잔액에서 빼기 (입력 토큰 추정)</label>
   </div>
   <div class="cl-section">
     <b>화면 테마</b>
@@ -1976,6 +1996,26 @@ function renderDiag() {
     }
 }
 
+/** Value of a cancelled-before-reply entry whether or not it was charged. */
+function cancelValue(e, w) {
+    if (e.costSrc === 'cancelled') return (e.tokenCost || 0) * rateOf(w);
+    return entryValue(e) || 0;
+}
+
+function cancelLine(w, unit) {
+    const list = periodEntries().filter(e => e.w === w.id && e.cancel);
+    if (!list.length) return null;
+    const early = list.filter(e => e.cancel === 'early');
+    const parts = [`취소한 요청 ${list.length}회`];
+    if (early.length) {
+        const v = early.reduce((a, e) => a + cancelValue(e, w), 0);
+        const skipped = early.filter(e => e.costSrc === 'cancelled').length;
+        const note = !skipped ? '잔액에 포함' : skipped === early.length ? '잔액 미반영' : `잔액 반영 ${early.length - skipped}회, 미반영 ${skipped}회`;
+        parts.push(`답 오기 전 ${early.length}회 · 약 ${fmt(v, unit)} (${note})`);
+    }
+    return el('div', { class: 'cl-sub', text: parts.join(' · '), title: '답이 오기 전에 취소한 요청은 입력 토큰만 추정했어요. 실제로 청구됐는지는 잔액 보정 때 비교해볼 수 있어요.' });
+}
+
 function cacheLine(w, unit) {
     const c = cacheStats(periodEntries().filter(e => e.w === w.id));
     if (!c.n) return c.unknown ? el('div', { class: 'cl-sub cl-cache-sum' }, `캐시 적중 알 수 없음 (${c.unknown}회 모두 추정 기록) `, helpBtn()) : null;
@@ -2038,6 +2078,7 @@ function renderWallets() {
             el('div', { class: 'cl-sub', text: `오늘 ${fmt(st.today, unit)} · 이번 달 ${fmt(st.month, unit)}` }),
             period === 'today' || period === 'month' ? null : el('div', { class: 'cl-sub cl-period-spend', text: `${periodLabel()} 사용 ${fmt(periodSpend(w), unit)}` }),
             cacheLine(w, unit),
+            cancelLine(w, unit),
             w.lastError ? el('div', { class: 'cl-sub cl-warn-text', text: `⚠️ ${w.lastError}` }) : null,
             stuckHint(w),
             el('div', { class: 'cl-row' },
@@ -2145,6 +2186,11 @@ async function calibrate(w) {
             approx: Math.max(0, (w.estApprox || 0) - after.approx),
             reason: '',
         };
+        const cancelled = S.entries.filter(e => e.w === w.id && e.cancel === 'early' && e.t > w.base.at && e.t <= at);
+        const inc = cancelled.filter(e => e.costSrc !== 'cancelled');
+        const exc = cancelled.filter(e => e.costSrc === 'cancelled');
+        report.cancelIn = { n: inc.length, v: inc.reduce((a, e) => a + cancelValue(e, w), 0) };
+        report.cancelOut = { n: exc.length, v: exc.reduce((a, e) => a + cancelValue(e, w), 0) };
         if (at <= w.base.at) report.reason = 'order';
         else if (!after.complete) report.reason = 'gone';
         else if (report.actual < 0) report.reason = 'topup';
@@ -2197,6 +2243,8 @@ function showCalibReport(w, r, after) {
             ? `✅ 자동 보정 적용: 앞으로 계산에 ×${r.newFactor.toFixed(2)}를 곱해요.`
             : `자동 보정이 꺼져 있어요. 켜면 앞으로 ×${r.newFactor.toFixed(2)}를 곱해서 계산해요.`);
     }
+    if (r.cancelIn?.n) lines.push(`장부 계산에는 답이 오기 전에 취소한 요청 ${r.cancelIn.n}회(약 ${fmt(r.cancelIn.v, unit)})가 들어 있어요. 이걸 빼면 ${fmt(r.shown - r.cancelIn.v, unit)}이에요. 실제로 줄어든 금액이 이쪽에 더 가까우면, 취소한 요청은 청구되지 않은 거예요.`);
+    if (r.cancelOut?.n) lines.push(`답이 오기 전에 취소한 요청 ${r.cancelOut.n}회(약 ${fmt(r.cancelOut.v, unit)})는 잔액에서 빼지 않았어요. 이걸 넣으면 장부 계산은 ${fmt(r.shown + r.cancelOut.v, unit)}이에요. 실제로 줄어든 금액이 이쪽에 더 가까우면, 취소한 요청도 청구된 거예요.`);
     if (after?.calls) lines.push(`기준 시각 이후 장부에 쌓인 ${after.calls}회(${fmt(after.adj, unit)})는 콘솔에 아직 안 잡힌 걸로 보고 잔액에서 빼요.`);
     if (r.calls && r.approx / r.calls > 0.3) lines.push(`⚠️ 기록의 ${Math.round(r.approx / r.calls * 100)}%가 토큰 수 추정(≈)이에요. 스트리밍을 켜면 훨씬 정확해져요.`);
     const html = `<div class="cl-report">${lines.map(l => `<p>${escapeHtml(l)}</p>`).join('')}</div>`;
@@ -2761,6 +2809,7 @@ function showCacheHelp() {
 const helpBtn = (text = '캐시란?') => el('button', { class: 'cl-help-btn', type: 'button', text, title: '캐시 설명 보기', onclick: (ev) => { ev.stopPropagation(); showCacheHelp(); } });
 
 function cacheBadge(e) {
+    if (e.cancel === 'early') return el('span', { class: 'cl-cache cl-cache-unk', text: '—', title: '답이 오기 전에 취소한 요청이에요' });
     if (e.est) return el('span', { class: 'cl-cache cl-cache-unk', text: '?', title: '응답에 토큰 정보가 없어서 캐시가 걸렸는지 알 수 없어요 (스트리밍을 끄고 보낸 요청 등)' });
     if (e.cached > 0) {
         const pct = e.in ? Math.round(Math.min(e.cached, e.in) / e.in * 100) : 0;
