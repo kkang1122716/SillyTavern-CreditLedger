@@ -145,3 +145,38 @@
 .cl-root .cl-scroll.cl-scroll-sm .cl-table { min-width: 420px; }
 .cl-root details > summary { cursor: pointer; font-size: 0.85em; opacity: 0.8; margin-top: 6px; }
 .cl-root .cl-tips { margin: 4px 0 0; padding-left: 1.2em; font-size: 0.88em; line-height: 1.55; }
+
+/* 1.2.3: failed requests */
+.cl-root .cl-err-cell { color: var(--warning, #e8a33d); white-space: nowrap; }
+.cl-root .cl-err-msg { font-size: 0.92em; opacity: 0.8; word-break: break-word; }
+.cl-root .cl-table tr.cl-err-row td { opacity: 0.8; }
+.cl-root .cl-table tr.cl-err-row td.cl-err-cell { opacity: 1; }
+
+/* 1.2.3: phones — no sideways scrolling */
+.cl-root .cl-prices { grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); }
+.cl-window .cl-grid { grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); }
+@media (max-width: 700px) {
+    .popup.cl-win-popup { width: calc(100vw - 8px) !important; max-width: none !important; padding: 4px 6px; }
+    .popup.cl-win-popup .popup-content { padding: 0 2px; }
+    .cl-window .cl-tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+    .cl-window .cl-tabs::-webkit-scrollbar { display: none; }
+    .cl-window .cl-tabs .cl-tab { flex: 0 0 auto; white-space: nowrap; padding: 6px 10px; }
+    .cl-window .cl-win-head { padding-right: 32px; }
+    .cl-root .cl-card { padding: 8px 10px; }
+    .cl-root .cl-big { font-size: 1.3em; }
+    .cl-root .cl-mode { margin-left: 0; }
+    .cl-root .cl-row .menu_button { padding: 5px 10px; }
+    .cl-root .cl-link-row > div { min-width: 0; flex-basis: 100%; }
+    .cl-root .cl-scroll .cl-table.cl-resp,
+    .cl-root .cl-scroll.cl-scroll-sm .cl-table.cl-resp { min-width: 0; }
+    .cl-root table.cl-resp, .cl-root table.cl-resp tbody { display: block; width: 100%; }
+    .cl-root table.cl-resp tr { display: block; border: 1px solid var(--cl-line); border-radius: 8px; padding: 6px 8px; margin: 6px 0; }
+    .cl-root table.cl-resp tr:first-child { display: none; }
+    .cl-root table.cl-resp td { display: flex; gap: 8px; align-items: baseline; border: none; padding: 2px 0; min-width: 0; word-break: break-word; }
+    .cl-root table.cl-resp td::before { content: attr(data-l); flex: 0 0 4.8em; opacity: 0.55; font-size: 0.92em; }
+    .cl-root table.cl-resp td:not([data-l])::before { content: none; }
+    .cl-root table.cl-resp td.cl-pick { display: inline-flex; width: auto; float: right; padding: 0; }
+    .cl-root table.cl-resp td.cl-nowrap { font-weight: 600; }
+    .cl-root table.cl-resp td:empty { display: none; }
+    .cl-root table.cl-resp tr:hover { background: none; }
+}

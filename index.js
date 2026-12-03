@@ -11,6 +11,7 @@ const MODULE = 'creditLedger';
 const PLUGIN = '/api/plugins/credit-ledger';
 const GEN_PATH = '/api/backends/chat-completions/generate';
 const MAX_ENTRIES = 800;
+const MAX_ERRORS = 200;
 const DAILY_KEEP_DAYS = 62;
 const LOG_ROWS = 200;
 const AUTO_DELAY_MS = 10_000;
@@ -51,6 +52,7 @@ const defaultSettings = Object.freeze({
     notify: true,
     autoCalib: true,
     countCancelled: true,
+    autoUpdate: true,
     showChat: true,
     showExt: true,
     showGen: true,
@@ -59,6 +61,7 @@ const defaultSettings = Object.freeze({
     prices: DEFAULT_PRICES,
     pricesVersion: PRICES_VERSION,
     entries: [],
+    errors: [],
     unpriced: [],
     originRules: [],
     budgetCur: '₩',
@@ -102,7 +105,34 @@ function settings() {
         w.totalSpent = Object.values(w.daily || {}).reduce((a, v) => a + (Number(v) || 0), 0);
         w.totalSince = days.length ? new Date(`${days[0]}T00:00:00`).getTime() : Date.now();
     }
+    // 1.2.3: key names saved before may hold more of the key than intended
+    // (ST shows full values when key exposure is on) — re-mask them.
+    if ((s.keyMaskV || 0) < 1) {
+        for (const e of s.entries || []) {
+            if (!e.kl) continue;
+            const m = /^([\s\S]*?) \(([\s\S]*)\)$/.exec(e.kl);
+            e.kl = m ? `${safeLabel(m[1])} (${safeMask(m[2])})` : safeLabel(e.kl);
+        }
+        s.keyMaskV = 1;
+    }
     return s;
+}
+
+/** Never show more than the last 3 characters of a key, and nothing of a JSON key. */
+function safeMask(v, slot = '') {
+    const t = String(v || '').trim();
+    if (!t) return '';
+    if (slot === 'vertexai_service_account_json' || t.startsWith('{') || /private_key|service_account|client_email/.test(t)) return 'JSON •••';
+    const tail = t.replace(/\s+/g, '').replace(/[*•]+/g, '').slice(-3);
+    return tail ? `•••${tail}` : '•••';
+}
+
+/** Key labels are the user's own, but a pasted key or JSON must not show up as a label. */
+function safeLabel(l) {
+    const t = String(l || 'Key').replace(/\s+/g, ' ').trim();
+    if (t.startsWith('{') || /private_key|service_account|BEGIN [A-Z ]*KEY/.test(t)) return 'JSON 키';
+    const masked = t.replace(/[A-Za-z0-9_\-]{24,}/g, '•••');
+    return masked.length > 40 ? masked.slice(0, 39) + '…' : masked;
 }
 const save = () => ctx().saveSettingsDebounced();
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -226,7 +256,7 @@ async function refreshActiveKeys() {
         const info = {};
         for (const slot of [...Object.keys(KEY_SLOTS), ...Object.keys(VIEW_KEY_SLOTS)]) {
             for (const k of Array.isArray(state?.[slot]) ? state[slot] : []) {
-                info[k.id] = { slot, label: String(k.label || 'Key'), masked: String(k.value || ''), active: !!k.active };
+                info[k.id] = { slot, label: safeLabel(k.label), masked: safeMask(k.value, slot), active: !!k.active };
                 if (k.active) act[slot] = k.id;
             }
         }
@@ -842,7 +872,11 @@ function textOfMessages(messages) {
 async function estimateUsage(meta, outText) {
     const c = ctx();
     const count = async (s) => {
-        try { return await c.getTokenCountAsync(s); } catch { return Math.ceil(String(s).length / 3); }
+        s = String(s || '');
+        // Long prompts: use the characters-per-token learned from exact replies
+        // instead of sending the whole prompt to the server tokenizer again.
+        if (s.length > 4000 && S.tokRatio > 0.5) return Math.ceil(s.length / S.tokRatio);
+        try { return await c.getTokenCountAsync(s); } catch { return Math.ceil(s.length / 3); }
     };
     return { in: await count(meta.promptText ?? textOfMessages(meta.messages)), out: await count(outText || ''), think: 0, cached: 0 };
 }
@@ -858,12 +892,105 @@ function mergeUsage(a, b) {
     };
 }
 
+// ------------------------------------------------------------ failed requests
+//
+// Google does not bill requests that fail with a 4xx/5xx error, so these are
+// kept apart from the spend log and never touch a balance.
+
+const ERR_KINDS = {
+    rate: ['요청 한도 초과 (429)', '돈 안 나가요. 짧은 시간에 너무 많이 보냈거나 분당 한도에 걸렸어요.'],
+    busy: ['서버 과부하 (503)', '돈 안 나가요. 서버가 바빠서 거절했어요. 잠시 뒤 다시 보내면 돼요.'],
+    server: ['서버 오류 (500)', '돈 안 나가요. 서비스 쪽 내부 오류예요.'],
+    timeout: ['시간 초과', '보통 안 나가요. 다만 중간 서버가 먼저 끊고 구글은 계속 답을 만들었다면 청구됐을 수 있어요.'],
+    auth: ['키·권한 오류 (401/403)', '돈 안 나가요. 키가 틀렸거나 권한·결제 설정 문제예요.'],
+    money: ['잔액·결제 문제', '돈 안 나가요. 잔액이 없거나 결제 계정 문제예요.'],
+    bad: ['잘못된 요청 (400)', '돈 안 나가요. 설정(모델 이름, 파라미터 등)이 맞지 않아요.'],
+    notfound: ['모델·주소 없음 (404)', '돈 안 나가요. 모델 이름이나 주소를 확인하세요.'],
+    blocked: ['프롬프트 차단', '입력 요금이 청구될 수 있어요. 안전 필터가 프롬프트를 막았어요.'],
+    empty: ['빈 답', '청구될 수 있어요. 모델이 생각만 하고 글을 안 냈거나 필터에 걸렸어요.'],
+    network: ['연결 실패', '요청이 서버에 닿지 않았다면 돈 안 나가요.'],
+    other: ['기타 오류', '보통 돈 안 나가요.'],
+};
+const errLabel = (k) => (ERR_KINDS[k] || ERR_KINDS.other)[0];
+
+function errInfo(body) {
+    const o = Array.isArray(body) ? body[0] : body;
+    const er = o?.error;
+    if (er && typeof er === 'object') return { code: Number(er.code) || 0, st: String(er.status || er.type || ''), msg: String(er.message || '') };
+    return { code: 0, st: '', msg: typeof er === 'string' ? er : typeof o?.message === 'string' ? o.message : typeof body === 'string' ? body : '' };
+}
+
+function classifyError(status, info) {
+    const c = info.code || status;
+    const t = `${info.st} ${info.msg}`.toLowerCase();
+    if (/prompt was blocked|blockreason|prohibited_content/.test(t)) return 'blocked';
+    if (/candidate text empty|no candidate/.test(t)) return 'empty';
+    if (c === 429 || /resource_exhausted|rate.?limit|too many requests/.test(t)) return 'rate';
+    if ([408, 504, 524].includes(c) || /deadline_exceeded|timed? ?out|timeout/.test(t)) return 'timeout';
+    if (c === 503 || c === 529 || /unavailable|overloaded/.test(t)) return 'busy';
+    if (c === 402 || /insufficient|balance|billing|余额|额度/.test(t)) return 'money';
+    if (c === 401 || c === 403 || /permission_denied|unauthenticated|api key not valid|invalid api key|无效的令牌/.test(t)) return 'auth';
+    if (info.st === 'network') return 'network';
+    if (c === 404 || /not_found/.test(t)) return 'notfound';
+    if (c === 400 || /invalid_argument/.test(t)) return 'bad';
+    if (c >= 500) return 'server';
+    return 'other';
+}
+
+/** Error text without addresses, project ids, e-mails or anything key-like. */
+function cleanMsg(m) {
+    return String(m || '')
+        .replace(/https?:\/\/[^\s"'<>)]+/g, (u) => { try { return maskHost(new URL(u).host); } catch { return '[주소]'; } })
+        .replace(/projects\/[^/\s"']+/g, 'projects/•••')
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '•••@•••')
+        .replace(/[A-Za-z0-9_\-]{24,}/g, '•••')
+        .replace(/\s+/g, ' ').trim().slice(0, 200);
+}
+
+function recordError(meta, status, info) {
+    if (meta.origin?.genRef) meta.origin.genRef.used = true;
+    const w = walletFor(meta);
+    const err = {
+        id: uid(),
+        t: Date.now(),
+        w: w?.id || null,
+        src: meta.source,
+        host: meta.host,
+        keyId: meta.keyId || '',
+        chat: meta.origin?.chat || '',
+        gen: meta.origin?.gen || '',
+        ext: meta.origin?.ext || '',
+        model: meta.model,
+        err: classifyError(status, info),
+        code: info.code || status || 0,
+        msg: cleanMsg(info.msg),
+    };
+    if (meta.direct) err.direct = true;
+    if (!err.ext && meta.fp) {
+        const rule = findRule(err.gen, err.model, meta.fp);
+        if (rule) err.ext = rule.ext;
+    }
+    S.errors.push(err);
+    if (S.errors.length > MAX_ERRORS) S.errors.splice(0, S.errors.length - MAX_ERRORS);
+    save();
+    renderAll();
+}
+
+async function handleError(meta, res) {
+    let text = '';
+    try { text = (await res.text()).slice(0, 4000); } catch { /* */ }
+    let body = text;
+    try { body = JSON.parse(text); } catch { /* plain text */ }
+    recordError(meta, res.status, errInfo(body));
+}
+
 async function handleResponse(meta, res) {
-    if (!res.ok) return;
+    if (!res.ok) return handleError(meta, res);
     if (meta.origin?.genRef) meta.origin.genRef.used = true;
     let usage = null;
     let outText = '';
     const ctype = res.headers.get('content-type') || '';
+    let streamErr = null;
     if (meta.stream && !ctype.includes('application/json')) {
         const reader = res.body.getReader();
         const dec = new TextDecoder();
@@ -876,6 +1003,7 @@ async function handleResponse(meta, res) {
             try { o = JSON.parse(data); } catch { return; }
             const u = readGeminiUsage(o) || readOpenAiUsage(o) || readOpenAiUsage(o?.message);
             if (u) usage = mergeUsage(usage, u);
+            if (o?.error && !streamErr) streamErr = errInfo(o);
             if (o?.type === 'content_block_delta' && typeof o.delta?.text === 'string') outText += o.delta.text;
             const parts = o?.candidates?.[0]?.content?.parts;
             if (Array.isArray(parts)) outText += parts.filter(p => !p.thought).map(p => p.text || '').join('');
@@ -901,7 +1029,8 @@ async function handleResponse(meta, res) {
     } else {
         let j = null;
         try { j = await res.json(); } catch { return; }
-        if (j?.error) return;
+        const hasError = (o) => o?.error && !readGeminiUsage(o) && !readOpenAiUsage(o);
+        if (hasError(j) || (Array.isArray(j) && j.length && j.every(hasError))) return recordError(meta, 200, errInfo(j));
         const list = Array.isArray(j) ? j : [j];
         for (const o of list) {
             const u = readGeminiUsage(o) || readOpenAiUsage(o);
@@ -912,6 +1041,7 @@ async function handleResponse(meta, res) {
         }
         outText ||= j?.choices?.[0]?.message?.content || '';
     }
+    if (streamErr && !usage && !outText) return recordError(meta, 200, streamErr);
     let estimated = false;
     if (!usage) {
         usage = await estimateUsage(meta, outText);
@@ -1156,6 +1286,7 @@ function renderBudget() {
 const CACHE_KEEP = 40;
 const CACHE_WINDOW_MS = 60 * 60 * 1000;
 const CACHE_MIN_TOK = 2048;
+const CACHE_MAX_CHARS = 3_000_000;
 const recentPrompts = [];
 const cacheSnips = new Map(); // entry id → text around the split (memory only)
 
@@ -1206,6 +1337,9 @@ function diagnosePrefix(meta) {
     }
     recentPrompts.push({ key, kind, text: cur.text, t: now, gen: meta.origin?.gen || '', ext: meta.origin?.ext || '' });
     if (recentPrompts.length > CACHE_KEEP) recentPrompts.shift();
+    // Long chats on a phone: keep memory bounded (~6 MB of text at most).
+    let chars = recentPrompts.reduce((a, r) => a + r.text.length, 0);
+    while (recentPrompts.length > 2 && chars > CACHE_MAX_CHARS) chars -= recentPrompts.shift().text.length;
     if (!best) return { cd: { first: 1, tot: cur.text.length, n: cur.starts.length } };
     let mi = cur.starts.length - 1;
     while (mi > 0 && cur.starts[mi] > bestLen) mi--;
@@ -1346,6 +1480,11 @@ function record(meta, usage, estimated) {
         tokenCost,
     };
     if (meta.cancel) entry.cancel = meta.cancel;
+    if (!estimated && usage.in > 500) {
+        const chars = (meta.promptText ?? textOfMessages(meta.messages)).length;
+        const r = chars / usage.in;
+        if (r > 0.5 && r < 12) S.tokRatio = S.tokRatio ? S.tokRatio * 0.8 + r * 0.2 : r;
+    }
     const skipCharge = meta.cancel === 'early' && !S.countCancelled;
     if (skipCharge && entry.costSrc === 'tokens') { entry.cost = 0; entry.costSrc = 'cancelled'; }
     if (meta.fp) entry.fp = meta.fp;
@@ -1406,6 +1545,7 @@ function installFetchHook() {
                 // Stopped before the first byte came back (often while the model was still thinking).
                 const aborted = err?.name === 'AbortError' || init?.signal?.aborted;
                 if (aborted) handleCancelled(meta).catch(() => {});
+                else try { recordError(meta, 0, { code: 0, st: 'network', msg: String(err?.message || '') }); } catch { /* */ }
             });
         }
         return p;
@@ -1679,6 +1819,15 @@ const WINDOW_HTML = `
     <label class="checkbox_label"><input class="cl-opt" data-opt="countCancelled" type="checkbox"> 답이 오기 전에 취소한 요청도 잔액에서 빼기 (입력 토큰 추정)</label>
   </div>
   <div class="cl-section">
+    <b>업데이트</b>
+    <label class="checkbox_label"><input class="cl-opt" data-opt="autoUpdate" type="checkbox"> 새 버전이 나오면 알아서 받기 (6시간마다 확인)</label>
+    <div class="cl-row">
+      <button type="button" class="menu_button cl-update-btn">지금 확인</button>
+      <span class="cl-note cl-version"></span>
+    </div>
+    <div class="cl-note">받은 뒤 새로고침하면 적용돼요. 서버 플러그인(쓰는 경우)은 자동으로 바뀌지 않아요.</div>
+  </div>
+  <div class="cl-section">
     <b>화면 테마</b>
     <div class="cl-row">
       <select id="cl_theme" class="text_pole cl-cur">
@@ -1803,9 +1952,11 @@ function selectTab(tab) {
     document.querySelectorAll('.cl-window [data-pane]').forEach(p => { p.hidden = p.dataset.pane !== tab; });
     document.querySelectorAll('.cl-window .cl-tab').forEach(b => b.classList.toggle('cl-tab-on', b.dataset.tab === tab));
     if (tab === 'prices') renderPrices();
-    if (tab === 'keys') refreshActiveKeys().then(renderKeys);
+    if (tab === 'keys') refreshActiveKeys().then(() => { renderKeys(); labelTables(document.getElementById('cl_keys')); });
     if (tab === 'cache') renderCacheLab();
     if (tab === 'links') refreshActiveKeys().then(renderLinks);
+    labelTables(document.querySelector('.cl-window'));
+    try { document.querySelector('.cl-window .cl-tab-on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* */ }
 }
 
 const KEY_TYPE = { api_key_vertexai: 'vertex', vertexai_service_account_json: 'vertex', api_key_makersuite: 'gemini', api_key_deepseek: 'deepseek' };
@@ -1936,11 +2087,14 @@ function openWindow(tab) {
     bindBudget(root);
     bindTheme(root);
     root.querySelectorAll('.cl-estimate-btn').forEach(b => b.addEventListener('click', () => estimateNext()));
+    root.querySelectorAll('.cl-update-btn').forEach(b => b.addEventListener('click', () => checkUpdate(true)));
+    loadMyVersion();
     windowPopup = new Popup(root, POPUP_TYPE.DISPLAY, null, {
         wide: true, large: true, allowVerticalScrolling: true, leftAlign: true,
         onClose: () => { windowPopup = null; },
     });
     applyTheme(windowPopup.dlg);
+    windowPopup.dlg.classList.add('cl-win-popup');
     windowPopup.show().catch(() => { windowPopup = null; });
     syncOptions();
     selectTab(tab || currentTab);
@@ -2079,6 +2233,7 @@ function renderWallets() {
             period === 'today' || period === 'month' ? null : el('div', { class: 'cl-sub cl-period-spend', text: `${periodLabel()} 사용 ${fmt(periodSpend(w), unit)}` }),
             cacheLine(w, unit),
             cancelLine(w, unit),
+            errorLine(w),
             w.lastError ? el('div', { class: 'cl-sub cl-warn-text', text: `⚠️ ${w.lastError}` }) : null,
             stuckHint(w),
             el('div', { class: 'cl-row' },
@@ -2639,6 +2794,7 @@ let summaryBy = 'ext';
 // ------------------------------------------------------- period filtering
 
 let period = 'month';   // today | yest | d7 | d30 | month | lastmonth | all | custom
+try { period = localStorage.getItem('cl_period') || 'month'; } catch { /* */ }
 let customFrom = '';
 let customTo = '';
 /** Entry ids ticked in the log table, for the "selected" subtotal. */
@@ -2730,7 +2886,7 @@ function periodSpend(w) {
 function periodBar(onChange) {
     const sel = el('select', { class: 'text_pole cl-cur' },
         ...PERIODS.map(([v, t]) => el('option', { value: v, text: t, selected: period === v })));
-    sel.addEventListener('change', () => { period = sel.value; onChange(); });
+    sel.addEventListener('change', () => { period = sel.value; try { localStorage.setItem('cl_period', period); } catch { /* */ } onChange(); });
     const row = el('div', { class: 'cl-row' }, el('b', { text: '기간' }), sel);
     if (period === 'custom') {
         const a = el('input', { type: 'date', class: 'text_pole cl-date', value: customFrom });
@@ -2910,6 +3066,99 @@ function renderWho() {
 
 let totalsBox = null;
 
+const LOG_VIEWS = [['spend', '요금 기록'], ['cancel', '취소한 요청만'], ['errors', '오류만 (요금 없음)'], ['all', '전부 (오류 포함)']];
+let logView = 'spend';
+try { logView = localStorage.getItem('cl_log_view') || 'spend'; } catch { /* */ }
+const periodErrors = () => (S.errors || []).filter(e => inPeriod(e.t));
+
+function setLogView(v) {
+    logView = v;
+    try { localStorage.setItem('cl_log_view', v); } catch { /* */ }
+}
+
+function logViewBar() {
+    const n = periodErrors().length;
+    const sel = el('select', { class: 'text_pole cl-cur' },
+        ...LOG_VIEWS.map(([v, t]) => el('option', { value: v, text: v === 'errors' && n ? `${t} · ${n}건` : t, selected: logView === v })));
+    sel.addEventListener('change', () => { setLogView(sel.value); renderLog(); });
+    return el('div', { class: 'cl-row' }, el('b', { text: '보기' }), sel);
+}
+
+function timeText(t, today = dayKey()) {
+    const d = new Date(t);
+    return (dayKey(t) === today ? '' : `${d.getMonth() + 1}/${d.getDate()} `) + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function walletCell(e, w) {
+    return w ? document.createTextNode(w.name) : el('span', { class: 'cl-warn-text', text: e.host ? maskHost(e.host) : (e.src || '?') });
+}
+
+function errorSummary(list) {
+    const card = el('div', { class: 'cl-card' }, el('b', { text: `${periodLabel()} 오류 ${list.length}건` }));
+    if (!list.length) {
+        card.append(el('div', { class: 'cl-note', text: '이 기간엔 실패한 요청이 없어요 👍' }));
+        return card;
+    }
+    const ul = el('ul', { class: 'cl-tips' });
+    for (const [k, l] of groupEntries(list, e => e.err)) {
+        ul.append(el('li', {}, el('b', { text: `${errLabel(k)} ${l.length}회` }), ` — ${(ERR_KINDS[k] || ERR_KINDS.other)[1]}`));
+    }
+    card.append(ul,
+        el('div', { class: 'cl-note', text: '구글은 400·500번대 오류로 실패한 요청에는 요금을 매기지 않아요. 그래서 이 기록은 잔액·합계에 들어가지 않아요. 오류는 최근 ' + MAX_ERRORS + '건만 보관하고, 오류 내용의 주소·키처럼 보이는 부분은 가려서 저장해요.' }),
+        el('div', { class: 'cl-row' }, el('button', {
+            class: 'menu_button cl-mini', text: '오류 기록 지우기',
+            onclick: async () => {
+                if (!await ctx().Popup.show.confirm('오류 기록 지우기', '저장된 오류 기록을 모두 지울까요? 요금 기록은 그대로예요.')) return;
+                S.errors = [];
+                save();
+                renderAll();
+            },
+        })));
+    return card;
+}
+
+function renderErrorLog(box) {
+    const list = periodErrors();
+    box.append(errorSummary(list));
+    if (!list.length) return;
+    const today = dayKey();
+    const tbl = el('table', { class: 'cl-table' },
+        el('tr', {}, ...['시간', '지갑', '사용처', '모델', '오류', '내용'].map(h => el('th', { text: h }))));
+    for (const e of list.slice(-LOG_ROWS).reverse()) {
+        const w = S.wallets.find(x => x.id === e.w);
+        tbl.append(el('tr', {},
+            el('td', { text: timeText(e.t, today), class: 'cl-nowrap' }),
+            el('td', {}, walletCell(e, w)),
+            el('td', { text: originText(e, { ...S, showModel: false }) || '—' }),
+            el('td', { text: e.model || '—', class: 'cl-model' }),
+            el('td', { class: 'cl-err-cell', text: errLabel(e.err), title: (ERR_KINDS[e.err] || ERR_KINDS.other)[1] }),
+            el('td', { class: 'cl-err-msg', text: e.msg || (e.code ? `HTTP ${e.code}` : '—') })));
+    }
+    box.append(el('div', { class: 'cl-card' }, el('div', { class: 'cl-scroll' }, tbl)));
+}
+
+function errorRow(e, today) {
+    const w = S.wallets.find(x => x.id === e.w);
+    return el('tr', { class: 'cl-err-row' },
+        el('td', { class: 'cl-pick' }),
+        el('td', { text: timeText(e.t, today), class: 'cl-nowrap' }),
+        el('td', {}, walletCell(e, w)),
+        el('td', { text: originText(e, { ...S, showModel: false }) || '—' }),
+        el('td', { text: e.model || '—', class: 'cl-model' }),
+        el('td', { text: '—' }),
+        el('td', { text: '—' }),
+        el('td', { class: 'cl-err-cell', text: `⚠️ ${errLabel(e.err)}`, title: `${(ERR_KINDS[e.err] || ERR_KINDS.other)[1]}${e.msg ? `\n${e.msg}` : ''}` }));
+}
+
+/** Wallet card line: failed requests in the period (no charge). */
+function errorLine(w) {
+    const list = periodErrors().filter(e => e.w === w.id);
+    if (!list.length) return null;
+    const by = groupEntries(list, e => e.err).slice(0, 3).map(([k, l]) => `${errLabel(k).replace(/ \(.*\)$/, '')} ${l.length}`);
+    return el('div', { class: 'cl-sub' }, `⚠️ 실패한 요청 ${list.length}회 (${by.join(' · ')}) · 요금 없음 `,
+        el('button', { class: 'cl-help-btn', type: 'button', text: '보기', onclick: () => { setLogView('errors'); selectTab('log'); renderLog(); } }));
+}
+
 /** Grand total for the period, plus the subtotal of whatever is ticked. */
 function refreshTotals() {
     if (!totalsBox) return;
@@ -2931,20 +3180,29 @@ function refreshTotals() {
 }
 
 function renderLog() {
+    renderLogInner();
+    labelTables(document.getElementById('cl_log'));
+}
+
+function renderLogInner() {
     const box = document.getElementById('cl_log');
     if (!box) return;
     box.replaceChildren();
 
     totalsBox = el('div', { class: 'cl-totals' });
-    box.append(el('div', { class: 'cl-card' }, periodBar(renderLog), totalsBox));
+    box.append(el('div', { class: 'cl-card' }, periodBar(renderLog), logViewBar(), totalsBox));
     refreshTotals();
 
-    box.append(renderOriginSummary());
+    if (logView === 'errors') { renderErrorLog(box); return; }
+    if (logView !== 'cancel') box.append(renderOriginSummary());
 
-    const inRange = periodEntries();
-    const rows = inRange.slice(-LOG_ROWS).reverse();
-    if (!rows.length) {
-        box.append(el('div', { class: 'cl-note', text: `${periodLabel()} 기록이 없어요.` }));
+    let inRange = periodEntries();
+    if (logView === 'cancel') inRange = inRange.filter(e => e.cancel);
+    if (logView === 'all') inRange = [...inRange, ...periodErrors()].sort((a, b) => a.t - b.t);
+    const allRows = inRange.slice(-LOG_ROWS).reverse();
+    const rows = allRows.filter(e => !e.err);
+    if (!allRows.length) {
+        box.append(el('div', { class: 'cl-note', text: logView === 'cancel' ? `${periodLabel()} 취소한 요청이 없어요.` : `${periodLabel()} 기록이 없어요.` }));
         return;
     }
 
@@ -2961,7 +3219,8 @@ function renderLog() {
             ...['시간', '지갑', '사용처', '모델', '입력/출력'].map(h => el('th', { text: h })),
             el('th', {}, '캐시 ', helpBtn('?')),
             el('th', { text: '비용' })));
-    for (const e of rows) {
+    for (const e of allRows) {
+        if (e.err) { tbl.append(errorRow(e, today)); continue; }
         const w = S.wallets.find(x => x.id === e.w);
         const tok = `${fmtTok(e.in)} / ${fmtTok(e.out + (e.think || 0))}${e.think ? ` (생각 ${fmtTok(e.think)})` : ''}${e.est ? ' ≈' : ''}`;
         const addBtn = !w ? el('button', {
@@ -2995,7 +3254,7 @@ function renderLog() {
             el('td', { text: entryCostText(e, w) }));
         tbl.append(tr);
     }
-    const more = inRange.length > rows.length ? ` (${inRange.length}건 중 최근 ${rows.length}건만 표시)` : '';
+    const more = inRange.length > allRows.length ? ` (${inRange.length}건 중 최근 ${allRows.length}건만 표시)` : '';
     box.append(el('div', { class: 'cl-scroll' }, tbl),
         el('div', { class: 'cl-note', text: `≈ 표시는 응답에 토큰 수가 없어서 실리태번 토큰 계산기로 추정한 값이에요 (생각 토큰은 빠져요).${more}` }),
         el('div', { class: 'cl-note' }, '캐시: 🟢 = 입력 중 캐시로 읽힌 비율, ⚪ = 안 걸림, ? = 알 수 없음. ', helpBtn('캐시 설명 보기')));
@@ -3064,7 +3323,9 @@ function renderKeys() {
         groups.get(g.id).list.push(e);
     }
     const list = [...groups.values()].sort((a, b) => b.list.length - a.list.length);
+    const errsBy = new Map(groupEntries(periodErrors(), e => keyGroupOf(e).id));
     for (const g of list) {
+        const errs = errsBy.get(g.id) || [];
         const wallets = [...new Set(g.list.map(e => S.wallets.find(x => x.id === e.w)?.name || '지갑 없음'))];
         const c = cacheStats(g.list);
         const inTok = g.list.reduce((a, e) => a + (e.in || 0), 0);
@@ -3079,6 +3340,7 @@ function renderKeys() {
             el('div', { class: 'cl-big cl-big-sm', text: sumText(sumByUnit(g.list)) }),
             el('div', { class: 'cl-sub', text: `지갑: ${wallets.join(', ')} · 마지막 사용 ${timeAgo(last)}` }),
             el('div', { class: 'cl-sub', text: `토큰 입력 ${fmtTok(inTok)} / 출력 ${fmtTok(outTok)} · 캐시 ${tokenRateText(c)}` }),
+            errs.length ? el('div', { class: 'cl-sub' }, `⚠️ 실패한 요청 ${errs.length}회 (${groupEntries(errs, e => e.err).slice(0, 3).map(([k, l]) => `${errLabel(k).replace(/ \(.*\)$/, '')} ${l.length}`).join(' · ')}) · 요금 없음`) : null,
             el('details', {},
                 el('summary', { text: '모델별 · 사용처별 자세히' }),
                 smallTable(['모델', '횟수', '합계', '캐시'], byModel),
@@ -3306,6 +3568,18 @@ function renderPrices() {
     box.append(list);
 }
 
+/** Phones: wide tables (5+ columns) turn into stacked cards; each cell gets its column name. */
+function labelTables(root) {
+    if (!root) return;
+    for (const t of root.querySelectorAll('table.cl-table:not(.cl-resp)')) {
+        const head = t.rows[0];
+        if (!head || head.cells.length < 5 || ![...head.cells].every(c => c.tagName === 'TH')) continue;
+        const names = [...head.cells].map(c => c.textContent.replace(/\s*\?$/, '').trim());
+        t.classList.add('cl-resp');
+        for (const r of [...t.rows].slice(1)) [...r.cells].forEach((c, i) => { if (names[i]) c.dataset.l = names[i]; });
+    }
+}
+
 function renderAll() {
     try {
         renderChip();
@@ -3318,6 +3592,7 @@ function renderAll() {
         // Heavier views: only while their tab is open.
         if (windowPopup && currentTab === 'keys') renderKeys();
         if (windowPopup && currentTab === 'cache') renderCacheLab();
+        labelTables(document.querySelector('.cl-window'));
     } catch (e) {
         console.warn('[credit-ledger] render failed', e);
     }
@@ -3346,6 +3621,58 @@ function mountPanel() {
     }
 }
 
+// ------------------------------------------------------------ self update
+//
+// Uses ST's own extension endpoints (git pull on the server), the same thing
+// the "Update" button in Manage Extensions does. Nothing is sent anywhere else.
+
+const EXT_FOLDER = (() => {
+    try { return decodeURIComponent(/\/third-party\/([^/]+)\//.exec(import.meta.url)[1]); } catch { return 'SillyTavern-CreditLedger'; }
+})();
+const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
+let myVersion = '';
+
+async function loadMyVersion() {
+    try { myVersion = String((await (await fetch(new URL('manifest.json', import.meta.url))).json()).version || ''); } catch { /* */ }
+    document.querySelectorAll('.cl-version').forEach(b => { b.textContent = myVersion ? `지금 버전 ${myVersion}` : ''; });
+}
+
+async function extCall(path, global) {
+    return fetch(`/api/extensions/${path}`, {
+        method: 'POST',
+        headers: ctx().getRequestHeaders(),
+        body: JSON.stringify({ extensionName: EXT_FOLDER, global }),
+    });
+}
+
+async function checkUpdate(manual = false) {
+    if (!manual) {
+        if (!S.autoUpdate) return;
+        let last = 0;
+        try { last = Number(localStorage.getItem('cl_update_at')) || 0; } catch { /* */ }
+        if (Date.now() - last < UPDATE_EVERY_MS) return;
+    }
+    try { localStorage.setItem('cl_update_at', String(Date.now())); } catch { /* */ }
+    try {
+        for (const global of [false, true]) {
+            const v = await extCall('version', global);
+            if (v.status === 404) continue;
+            if (!v.ok) throw new Error(`HTTP ${v.status}`);
+            const info = await v.json();
+            if (info.isUpToDate) { if (manual) toastr.success('이미 최신 버전이에요.', '크레딧 장부'); return; }
+            const u = await extCall('update', global);
+            if (!u.ok) throw new Error(u.status === 403 ? '관리자만 업데이트할 수 있어요' : `HTTP ${u.status}`);
+            toastr.success('새 버전을 받아왔어요. 여기를 누르거나 새로고침하면 적용돼요.', '💳 크레딧 장부 업데이트', {
+                timeOut: 0, extendedTimeOut: 0, closeButton: true, onclick: () => location.reload(),
+            });
+            return;
+        }
+        if (manual) toastr.warning('확장 폴더를 찾지 못했어요. 확장 관리에서 직접 업데이트해주세요.', '크레딧 장부');
+    } catch (e) {
+        if (manual) toastr.warning(`업데이트 확인 실패: ${e.message || e}`, '크레딧 장부');
+    }
+}
+
 // ------------------------------------------------------------ init
 
 (function init() {
@@ -3369,6 +3696,7 @@ function mountPanel() {
         refreshActiveKeys().then(() => renderAll());
         eventSource.on(event_types.APP_READY, refreshActiveKeys);
         eventSource.on(event_types.APP_READY, () => setTimeout(probeWrappers, 3000));
+        eventSource.on(event_types.APP_READY, () => setTimeout(() => checkUpdate(false), 20_000));
         eventSource.on(event_types.GENERATION_STARTED, onGenStarted);
         for (const ev of ['GENERATION_ENDED', 'GENERATION_STOPPED']) if (event_types[ev]) eventSource.on(event_types[ev], onGenEnded);
         for (const ev of ['SECRET_WRITTEN', 'SECRET_DELETED', 'SECRET_ROTATED', 'SECRET_EDITED']) {
