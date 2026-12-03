@@ -7,8 +7,8 @@
     "js": "index.js",
     "css": "style.css",
     "author": "kkang1122716",
-    "version": "1.2.3",
+    "version": "1.2.4",
     "homePage": "https://github.com/kkang1122716/SillyTavern-CreditLedger",
-    "auto_update": true,
+    "auto_update": false,
     "minimum_client_version": "1.13.0"
 }

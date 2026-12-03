@@ -52,7 +52,6 @@ const defaultSettings = Object.freeze({
     notify: true,
     autoCalib: true,
     countCancelled: true,
-    autoUpdate: true,
     showChat: true,
     showExt: true,
     showGen: true,
@@ -1819,15 +1818,6 @@ const WINDOW_HTML = `
     <label class="checkbox_label"><input class="cl-opt" data-opt="countCancelled" type="checkbox"> 답이 오기 전에 취소한 요청도 잔액에서 빼기 (입력 토큰 추정)</label>
   </div>
   <div class="cl-section">
-    <b>업데이트</b>
-    <label class="checkbox_label"><input class="cl-opt" data-opt="autoUpdate" type="checkbox"> 새 버전이 나오면 알아서 받기 (6시간마다 확인)</label>
-    <div class="cl-row">
-      <button type="button" class="menu_button cl-update-btn">지금 확인</button>
-      <span class="cl-note cl-version"></span>
-    </div>
-    <div class="cl-note">받은 뒤 새로고침하면 적용돼요. 서버 플러그인(쓰는 경우)은 자동으로 바뀌지 않아요.</div>
-  </div>
-  <div class="cl-section">
     <b>화면 테마</b>
     <div class="cl-row">
       <select id="cl_theme" class="text_pole cl-cur">
@@ -2087,8 +2077,6 @@ function openWindow(tab) {
     bindBudget(root);
     bindTheme(root);
     root.querySelectorAll('.cl-estimate-btn').forEach(b => b.addEventListener('click', () => estimateNext()));
-    root.querySelectorAll('.cl-update-btn').forEach(b => b.addEventListener('click', () => checkUpdate(true)));
-    loadMyVersion();
     windowPopup = new Popup(root, POPUP_TYPE.DISPLAY, null, {
         wide: true, large: true, allowVerticalScrolling: true, leftAlign: true,
         onClose: () => { windowPopup = null; },
@@ -3621,58 +3609,6 @@ function mountPanel() {
     }
 }
 
-// ------------------------------------------------------------ self update
-//
-// Uses ST's own extension endpoints (git pull on the server), the same thing
-// the "Update" button in Manage Extensions does. Nothing is sent anywhere else.
-
-const EXT_FOLDER = (() => {
-    try { return decodeURIComponent(/\/third-party\/([^/]+)\//.exec(import.meta.url)[1]); } catch { return 'SillyTavern-CreditLedger'; }
-})();
-const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
-let myVersion = '';
-
-async function loadMyVersion() {
-    try { myVersion = String((await (await fetch(new URL('manifest.json', import.meta.url))).json()).version || ''); } catch { /* */ }
-    document.querySelectorAll('.cl-version').forEach(b => { b.textContent = myVersion ? `지금 버전 ${myVersion}` : ''; });
-}
-
-async function extCall(path, global) {
-    return fetch(`/api/extensions/${path}`, {
-        method: 'POST',
-        headers: ctx().getRequestHeaders(),
-        body: JSON.stringify({ extensionName: EXT_FOLDER, global }),
-    });
-}
-
-async function checkUpdate(manual = false) {
-    if (!manual) {
-        if (!S.autoUpdate) return;
-        let last = 0;
-        try { last = Number(localStorage.getItem('cl_update_at')) || 0; } catch { /* */ }
-        if (Date.now() - last < UPDATE_EVERY_MS) return;
-    }
-    try { localStorage.setItem('cl_update_at', String(Date.now())); } catch { /* */ }
-    try {
-        for (const global of [false, true]) {
-            const v = await extCall('version', global);
-            if (v.status === 404) continue;
-            if (!v.ok) throw new Error(`HTTP ${v.status}`);
-            const info = await v.json();
-            if (info.isUpToDate) { if (manual) toastr.success('이미 최신 버전이에요.', '크레딧 장부'); return; }
-            const u = await extCall('update', global);
-            if (!u.ok) throw new Error(u.status === 403 ? '관리자만 업데이트할 수 있어요' : `HTTP ${u.status}`);
-            toastr.success('새 버전을 받아왔어요. 여기를 누르거나 새로고침하면 적용돼요.', '💳 크레딧 장부 업데이트', {
-                timeOut: 0, extendedTimeOut: 0, closeButton: true, onclick: () => location.reload(),
-            });
-            return;
-        }
-        if (manual) toastr.warning('확장 폴더를 찾지 못했어요. 확장 관리에서 직접 업데이트해주세요.', '크레딧 장부');
-    } catch (e) {
-        if (manual) toastr.warning(`업데이트 확인 실패: ${e.message || e}`, '크레딧 장부');
-    }
-}
-
 // ------------------------------------------------------------ init
 
 (function init() {
@@ -3696,7 +3632,6 @@ async function checkUpdate(manual = false) {
         refreshActiveKeys().then(() => renderAll());
         eventSource.on(event_types.APP_READY, refreshActiveKeys);
         eventSource.on(event_types.APP_READY, () => setTimeout(probeWrappers, 3000));
-        eventSource.on(event_types.APP_READY, () => setTimeout(() => checkUpdate(false), 20_000));
         eventSource.on(event_types.GENERATION_STARTED, onGenStarted);
         for (const ev of ['GENERATION_ENDED', 'GENERATION_STOPPED']) if (event_types[ev]) eventSource.on(event_types[ev], onGenEnded);
         for (const ev of ['SECRET_WRITTEN', 'SECRET_DELETED', 'SECRET_ROTATED', 'SECRET_EDITED']) {
