@@ -2410,7 +2410,8 @@ function rawBetween(w, from, to) {
     const rate = rateOf(w);
     const r = { raw: 0, calls: 0, approx: 0 };
     for (const e of S.entries) {
-        if (e.w !== w.id || e.t < from || e.t >= to || !Number.isFinite(e.tokenCost)) continue;
+        // Requests cancelled before a reply aren't charged by the ledger (unless set to), so leave them out too.
+        if (e.w !== w.id || e.t < from || e.t >= to || !Number.isFinite(e.tokenCost) || e.costSrc === 'cancelled') continue;
         r.raw += e.tokenCost * rate;
         r.calls++;
         if (e.est) r.approx++;
