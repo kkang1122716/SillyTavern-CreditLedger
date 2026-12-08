@@ -2450,7 +2450,7 @@ async function calibrateByCost(w) {
     const back = (n) => { let d = today; for (let i = 0; i < n; i++) d = ptYmd(ptDayStart(d) - 3600e3); return d; };
     const from = el('input', { class: 'text_pole cl-date', type: 'date', value: back(3) });
     const to = el('input', { class: 'text_pole cl-date', type: 'date', value: yest, max: today });
-    const amount = el('input', { class: 'text_pole', type: 'text', inputmode: 'decimal', placeholder: `콘솔에 나온 비용 (${unit || '$'})` });
+    const amount = el('input', { class: 'text_pole', type: 'text', inputmode: 'decimal', placeholder: `보고서의 소계 (${unit || '$'})` });
     const preview = el('div', { class: 'cl-note' });
     const upd = () => {
         if (!from.value || !to.value || from.value > to.value) { preview.textContent = '날짜를 확인해주세요.'; return; }
@@ -2462,10 +2462,10 @@ async function calibrateByCost(w) {
     upd();
     const box = el('div', { class: 'cl-root cl-help' },
         el('h4', { text: `${w.name} — 콘솔 사용액으로 보정` }),
-        el('div', { class: 'cl-note', text: '구글 클라우드 콘솔 → 결제 → 보고서에서 같은 기간을 고르고, 크레딧이 빠지기 전 "비용(Cost)" 금액을 넣어주세요. 잔액 비교와 달리 기준 잔액이 틀렸거나 충전이 있어도 정확해요.' }),
+        el('div', { class: 'cl-note', text: '구글 클라우드 콘솔 → 결제 → 보고서에서 같은 기간을 고르고 "소계" 금액을 넣어주세요. 프로모션 할인("기타 절감")은 단가표에 이미 들어 있어서 빠진 금액(소계)이 맞아요. 단, 무료 크레딧("크레딧" 칸)이 빠졌다면 그만큼은 다시 더해주세요. 잔액 비교와 달리 기준 잔액이 틀렸거나 충전이 있어도 정확해요.' }),
         el('div', { class: 'cl-note', text: '날짜는 구글 결제일(미국 태평양 시간) 기준이에요. 콘솔은 늦게 반영되니 오늘은 빼고, 다 반영된 날까지만 고르세요.' }),
         el('div', { class: 'cl-row' }, el('span', { text: '기간' }), from, el('span', { text: '~' }), to),
-        el('label', { class: 'cl-field' }, el('span', { text: '콘솔에 나온 그 기간 비용' }), amount),
+        el('label', { class: 'cl-field' }, el('span', { text: '콘솔 보고서의 그 기간 소계 (무료 크레딧은 빼기 전)' }), amount),
         preview);
     const ok = await themedPopup(new Popup(box, POPUP_TYPE.CONFIRM, '', { okButton: '보정', cancelButton: '취소' })).show();
     if (!ok) return;
