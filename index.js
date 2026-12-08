@@ -1952,7 +1952,7 @@ function renderDiag() {
     const box = document.getElementById('cl_diag');
     if (!box) return;
     box.replaceChildren(
-        el('div', { class: 'cl-note', text: '자동 보정은 이렇게 동작해요: 지갑의 "잔액 보정"에 콘솔에서 본 실제 잔액을 넣으면, 지난 보정 이후 장부가 계산한 금액과 실제로 줄어든 금액을 비교해요. 차이만큼 다음 계산에 배율을 곱해요. 보정할수록 정확해지고, 충전·최근 사용·너무 큰 차이처럼 믿기 어려운 경우는 자동으로 건너뛰어요.' }),
+        el('div', { class: 'cl-note', text: '자동 보정은 이렇게 동작해요: 지갑의 "잔액 보정"에 콘솔에서 본 실제 잔액을 넣으면, 지난 보정 이후 장부가 계산한 금액과 실제로 줄어든 금액을 비교해요. 차이만큼 다음 계산에 배율을 곱해요. 보정할수록 정확해지고, 충전·최근 사용·너무 큰 차이처럼 믿기 어려운 경우는 자동으로 건너뛰어요. 가장 정확한 건 "콘솔 사용액으로 보정"이에요: 콘솔 결제 보고서의 기간 비용과 같은 기간 장부를 바로 비교해서, 기준 잔액이 틀렸거나 충전이 있어도 맞출 수 있어요.' }),
     );
     if (S.unpriced.length) box.append(el('div', { class: 'cl-note cl-warn-text', text: `⚠️ 단가표에 없는 모델: ${S.unpriced.join(', ')} → "단가표" 탭에서 추가하면 계산돼요.` }));
     const priced = S.wallets.filter(w => !TYPES[w.type]?.lookup);
@@ -1972,7 +1972,13 @@ function renderDiag() {
             ...lines.map(l => el('div', { class: 'cl-sub', text: l })),
             el('div', { class: 'cl-row' },
                 el('button', { class: 'menu_button', text: '잔액 보정', onclick: () => calibrate(w) }),
-                f ? el('button', { class: 'menu_button', text: '보정 초기화', onclick: () => { w.calib = null; save(); renderAll(); } }) : null)));
+                el('button', { class: 'menu_button', text: '콘솔 사용액으로 보정', title: '콘솔 결제 보고서의 기간 비용과 비교해서 배율을 맞춰요 (가장 정확)', onclick: () => calibrateByCost(w) }),
+                f ? el('button', { class: 'menu_button', text: '보정 초기화', onclick: async () => {
+                    if (!await ctx().Popup.show.confirm('보정 초기화', '배율을 ×1.00으로 되돌릴까요? 지난번 잔액 보정 이후 기록 금액도 단가표 그대로 다시 계산해요.')) return;
+                    w.calib = null;
+                    if (w.base) repriceSince(w, w.base.at, 1);
+                    save(); renderAll();
+                } }) : null)));
     }
 }
 
@@ -2103,7 +2109,8 @@ function spendAfter(w, at) {
 async function askBalance(w) {
     const { Popup, POPUP_TYPE } = ctx();
     const cur = remainingOf(w);
-    const amount = el('input', { class: 'text_pole', type: 'text', inputmode: 'decimal', value: cur.value !== null ? cur.value.toFixed(2) : '' });
+    // Never prefill the ledger's own estimate: saving it unchanged would make the next comparison meaningless.
+    const amount = el('input', { class: 'text_pole', type: 'text', inputmode: 'decimal', value: '', placeholder: cur.value !== null ? `장부 추정 ${fmt(cur.value, walletUnit(w))} — 콘솔 숫자를 직접 넣어주세요` : '콘솔에서 본 숫자' });
     const when = el('input', { class: 'text_pole', type: 'datetime-local', value: toLocalInput(Date.now()) });
     const quick = (label, t) => el('button', { type: 'button', class: 'menu_button cl-mini', text: label, onclick: () => { when.value = toLocalInput(t()); } });
     const box = el('div', { class: 'cl-root cl-help' },
@@ -2124,6 +2131,17 @@ async function askBalance(w) {
     if (!Number.isFinite(at)) at = Date.now();
     if (at > Date.now() + 60000) { toastr.warning('미래 시각은 넣을 수 없어요.'); return null; }
     return { n, at: Math.min(at, Date.now()) };
+}
+
+/** The balance went up: a top-up, or the previous reference balance was wrong. Only the user knows. */
+async function askTopup(w, r) {
+    const { Popup, POPUP_TYPE } = ctx();
+    const unit = walletUnit(w);
+    const box = el('div', { class: 'cl-root cl-help' },
+        el('h4', { text: '잔액이 지난번보다 늘었어요' }),
+        el('div', { class: 'cl-note', text: `지난번 기준 잔액 ${fmt(w.base.amount, unit)} (${fmtWhen(w.base.at)}) → 이번 ${fmt(w.base.amount - r.actual, unit)}` }),
+        el('div', { class: 'cl-note', text: '그 사이에 충전하거나 크레딧(무료 크레딧·환불 등)이 추가됐나요?' }));
+    return !!await themedPopup(new Popup(box, POPUP_TYPE.CONFIRM, '', { okButton: '네, 충전·추가했어요', cancelButton: '아니요' })).show();
 }
 
 async function calibrate(w) {
@@ -2147,7 +2165,7 @@ async function calibrate(w) {
         };
         if (at <= w.base.at) report.reason = 'order';
         else if (!after.complete) report.reason = 'gone';
-        else if (report.actual < 0) report.reason = 'topup';
+        else if (report.actual < 0) report.reason = await askTopup(w, report) ? 'topup' : 'badbase';
         else if (report.calls < CALIB_MIN_CALLS || report.raw / rateOf(w) < CALIB_MIN_SPEND) report.reason = 'small';
         else if (now - at < CALIB_RECENT_MS && at - lastUse < CALIB_RECENT_MS) report.reason = 'recent';
         else {
@@ -2175,6 +2193,131 @@ async function calibrate(w) {
     else if (after.calls) toastr.info(`${fmtWhen(at)} 이후 장부에 쌓인 ${after.calls}회(${fmt(after.adj, walletUnit(w))})를 빼고 잔액을 계산해요.`);
 }
 
+// ------------------------------------------------------------ calibrate from the console's cost report
+// Comparing balances needs two correct reference balances and no top-ups in between.
+// The console's cost for a range of billing days needs neither, so it is the sturdier check.
+
+/** Google billing-day (US Pacific) date of a timestamp, as YYYY-MM-DD. */
+function ptYmd(t = Date.now()) {
+    try {
+        return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(t));
+    } catch { return dayKey(t); }
+}
+
+/** Start of a Pacific billing day given as YYYY-MM-DD. */
+function ptDayStart(ymd) {
+    const [y, m, d] = ymd.split('-').map(Number);
+    // 14:00 UTC is always inside that Pacific day (06:00 or 07:00 there).
+    return billingDayStart(Date.UTC(y, m - 1, d, 14));
+}
+
+function nextYmd(ymd) {
+    const [y, m, d] = ymd.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+}
+
+/** Ledger's token-price total (no correction) for this wallet between two times. */
+function rawBetween(w, from, to) {
+    const rate = rateOf(w);
+    const r = { raw: 0, calls: 0, approx: 0 };
+    for (const e of S.entries) {
+        if (e.w !== w.id || e.t < from || e.t >= to || !Number.isFinite(e.tokenCost)) continue;
+        r.raw += e.tokenCost * rate;
+        r.calls++;
+        if (e.est) r.approx++;
+    }
+    r.complete = S.entries.length < MAX_ENTRIES || !S.entries.length || S.entries[0].t <= from;
+    return r;
+}
+
+/** Re-prices this wallet's token-priced records from `since` with a new factor, keeping day totals in step. */
+function repriceSince(w, since, factor) {
+    const rate = rateOf(w);
+    let n = 0;
+    for (const e of S.entries) {
+        if (e.w !== w.id || e.t < since || e.costSrc !== 'tokens' || !Number.isFinite(e.tokenCost) || !Number.isFinite(e.cost)) continue;
+        const next = e.tokenCost * rate * factor;
+        const delta = next - e.cost;
+        if (!delta) continue;
+        e.cost = next;
+        const k = dayKey(e.t);
+        if (w.daily && Number.isFinite(w.daily[k])) w.daily[k] = Math.max(0, w.daily[k] + delta);
+        if (Number.isFinite(w.totalSpent)) w.totalSpent = Math.max(0, w.totalSpent + delta);
+        n++;
+    }
+    if (w.base) {
+        // Same rule as chargeTokens: only records from the reference time on count against the balance.
+        w.spentSinceBase = S.entries.filter(e => e.w === w.id && e.t >= w.base.at && Number.isFinite(e.cost) && Number.isFinite(e.tokenCost)).reduce((a, e) => a + e.cost, 0);
+    }
+    return n;
+}
+
+async function calibrateByCost(w) {
+    const { Popup, POPUP_TYPE } = ctx();
+    const unit = walletUnit(w);
+    const today = ptYmd();
+    const yest = ptYmd(billingDayStart() - 3600e3);
+    const back = (n) => { let d = today; for (let i = 0; i < n; i++) d = ptYmd(ptDayStart(d) - 3600e3); return d; };
+    const from = el('input', { class: 'text_pole cl-date', type: 'date', value: back(3) });
+    const to = el('input', { class: 'text_pole cl-date', type: 'date', value: yest, max: today });
+    const amount = el('input', { class: 'text_pole', type: 'text', inputmode: 'decimal', placeholder: `콘솔에 나온 비용 (${unit || '$'})` });
+    const preview = el('div', { class: 'cl-note' });
+    const upd = () => {
+        if (!from.value || !to.value || from.value > to.value) { preview.textContent = '날짜를 확인해주세요.'; return; }
+        const r = rawBetween(w, ptDayStart(from.value), ptDayStart(nextYmd(to.value)));
+        preview.textContent = `이 기간 장부 기록: ${r.calls}회, 단가표 그대로 ${fmt(r.raw, unit)}${r.complete ? '' : ' (오래된 기록 일부가 지워져서 모자랄 수 있어요)'}`;
+    };
+    from.addEventListener('change', upd);
+    to.addEventListener('change', upd);
+    upd();
+    const box = el('div', { class: 'cl-root cl-help' },
+        el('h4', { text: `${w.name} — 콘솔 사용액으로 보정` }),
+        el('div', { class: 'cl-note', text: '구글 클라우드 콘솔 → 결제 → 보고서에서 같은 기간을 고르고, 크레딧이 빠지기 전 "비용(Cost)" 금액을 넣어주세요. 잔액 비교와 달리 기준 잔액이 틀렸거나 충전이 있어도 정확해요.' }),
+        el('div', { class: 'cl-note', text: '날짜는 구글 결제일(미국 태평양 시간) 기준이에요. 콘솔은 늦게 반영되니 오늘은 빼고, 다 반영된 날까지만 고르세요.' }),
+        el('div', { class: 'cl-row' }, el('span', { text: '기간' }), from, el('span', { text: '~' }), to),
+        el('label', { class: 'cl-field' }, el('span', { text: '콘솔에 나온 그 기간 비용' }), amount),
+        preview);
+    const ok = await themedPopup(new Popup(box, POPUP_TYPE.CONFIRM, '', { okButton: '보정', cancelButton: '취소' })).show();
+    if (!ok) return;
+    const cost = Number(String(amount.value).replace(/[^0-9.\-]/g, ''));
+    if (!String(amount.value).trim() || !Number.isFinite(cost) || cost < 0) { toastr.warning('비용을 숫자로 입력해주세요.'); return; }
+    if (!from.value || !to.value || from.value > to.value) { toastr.warning('날짜를 확인해주세요.'); return; }
+    const start = ptDayStart(from.value);
+    const end = ptDayStart(nextYmd(to.value));
+    const r = rawBetween(w, start, end);
+    const lines = [
+        `기간: ${from.value} ~ ${to.value} (구글 결제일 기준)`,
+        `장부 계산 (단가표 그대로): ${fmt(r.raw, unit)} · ${r.calls}회`,
+        `콘솔 비용: ${fmt(cost, unit)}`,
+    ];
+    let why = '';
+    if (!r.complete) why = '그 기간의 오래된 기록 일부가 이미 지워져서 비교할 수 없어요. 더 최근 기간으로 해주세요.';
+    else if (r.calls < CALIB_MIN_CALLS || r.raw / rateOf(w) < CALIB_MIN_SPEND) why = `그 기간 기록이 너무 적어요 (${CALIB_MIN_CALLS}회 미만이거나 금액이 아주 작음). 기간을 늘려주세요.`;
+    else if (end > Date.now() - 6 * 3600e3) why = '끝 날짜가 너무 최근이에요. 콘솔에 아직 다 반영되지 않았을 수 있어서 보정하지 않았어요. 어제까지로 해주세요.';
+    const measured = r.raw > 0 ? cost / r.raw : NaN;
+    if (!why && Number.isFinite(measured)) {
+        lines.push(`오차: 단가표 기준 ${measured >= 1 ? '+' : ''}${Math.round((measured - 1) * 100)}%`);
+        if (measured < 0.2 || measured > 5) why = '차이가 5배 이상이에요. 같은 결제 계정의 다른 서비스 비용이 섞였거나, 기간·금액·지갑이 맞는지 확인해주세요. 보정하지 않았어요.';
+    }
+    if (why) {
+        lines.push(`ℹ️ ${why}`);
+    } else if (!S.autoCalib) {
+        lines.push(`자동 보정이 꺼져 있어요. 켜면 ×${measured.toFixed(2)}로 계산해요.`);
+    } else {
+        // The user gave a clean measurement: use it as is instead of blending with an older, possibly wrong factor.
+        const prev = calibFactor(w);
+        w.calib = { factor: measured, at: Date.now(), n: (w.calib?.n || 0) + 1, last: measured, by: 'cost' };
+        const since = Math.min(start, w.base?.at ?? start);
+        const n = repriceSince(w, since, measured);
+        lines.push(`✅ 보정 배율 ×${prev.toFixed(2)} → ×${measured.toFixed(2)}`);
+        if (n) lines.push(`${fmtWhen(since)} 이후 기록 ${n}건의 금액과 남은 잔액·오늘·이번 달·누적 사용액을 새 배율로 다시 계산했어요.`);
+        if (r.approx / r.calls > 0.3) lines.push(`⚠️ 기록의 ${Math.round(r.approx / r.calls * 100)}%가 토큰 수 추정(≈)이에요. 스트리밍을 켜면 더 정확해져요.`);
+        save();
+        renderAll();
+    }
+    ctx().Popup.show.text(`${w.name} 보정 결과`, `<div class="cl-report">${lines.map(l => `<p>${escapeHtml(l)}</p>`).join('')}</div>`);
+}
+
 function showCalibReport(w, r, after) {
     const unit = walletUnit(w);
     const lines = [
@@ -2184,7 +2327,8 @@ function showCalibReport(w, r, after) {
     ];
     if (r.measured) lines.push(`오차: 단가표 기준 ${r.measured >= 1 ? '+' : ''}${Math.round((r.measured - 1) * 100)}%`);
     const why = {
-        topup: '잔액이 오히려 늘었어요. 충전이나 크레딧 추가가 있었던 것 같아서 이번엔 자동 보정하지 않았어요.',
+        topup: '충전·크레딧 추가가 있어서 이 구간은 비교에 못 써요. 잔액만 맞췄어요.',
+        badbase: '충전이 없었는데 잔액이 늘었다면, 지난번에 넣은 기준 잔액이 실제보다 낮았던 거예요 (예: 장부 추정치가 채워진 채로 저장됨). 이 구간은 비교에 못 써서 잔액만 맞췄어요. 배율이 틀린 것 같으면 진단·설정 탭의 "콘솔 사용액으로 보정"을 써주세요. 기준 잔액이 틀려도 정확하게 맞출 수 있어요.',
         small: `아직 사용량이 적어서(${CALIB_MIN_CALLS}회 또는 ${fmt(CALIB_MIN_SPEND * rateOf(w), unit)} 미만) 비교하기 일러요. 잔액만 맞춰뒀어요.`,
         recent: '기준 시각이 지금이고 그 직전 3시간 안에 사용 기록이 있어요. 구글 결제는 늦게 반영돼서 이번엔 자동 보정을 건너뛰고 잔액만 맞췄어요. 다음엔 기준 시각을 "구글 결제일 오늘 시작"처럼 다 반영된 시각으로 넣어주세요.',
         order: '기준 시각이 지난번 보정 시각보다 앞이라 비교할 수 없어요. 잔액만 맞췄어요.',
@@ -2192,6 +2336,7 @@ function showCalibReport(w, r, after) {
         outlier: '차이가 너무 커요(5배 이상). 같은 결제 계정에서 다른 서비스를 썼거나, 단가표에 없는/틀린 모델이 있을 수 있어요. 자동 보정하지 않았어요.',
     }[r.reason];
     if (why) lines.push(`ℹ️ ${why}`);
+    if (why && calibFactor(w) !== 1) lines.push(`지금 적용 중인 보정 배율은 ×${calibFactor(w).toFixed(2)}예요. 장부가 계속 많이(또는 적게) 세고 있다면 이 배율 때문일 수 있어요.`);
     else if (r.newFactor) {
         lines.push(S.autoCalib
             ? `✅ 자동 보정 적용: 앞으로 계산에 ×${r.newFactor.toFixed(2)}를 곱해요.`
