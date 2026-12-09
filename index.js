@@ -2136,11 +2136,18 @@ function renderDiag() {
                 el('button', { class: 'menu_button', text: '잔액 보정', onclick: () => calibrate(w) }),
                 el('button', { class: 'menu_button', text: '콘솔 보고서로 맞추기', title: '콘솔 결제 보고서의 소계로 잔액과 배율을 한 번에 맞춰요 (가장 정확)', onclick: () => calibrateByCost(w) }),
                 f ? el('button', { class: 'menu_button', text: '보정 초기화', onclick: async () => {
-                    if (!await ctx().Popup.show.confirm('보정 초기화', '배율을 ×1.00으로 되돌릴까요? 지난번 잔액 보정 이후 기록 금액도 단가표 그대로 다시 계산해요.')) return;
+                    if (!await ctx().Popup.show.confirm('보정 초기화', '배율을 ×1.00으로 되돌리고, 남아 있는 기록 금액을 전부 단가표 그대로 다시 계산할까요? 남은 잔액·오늘·이번 달·누적 사용액도 같이 바뀌어요.')) return;
                     w.calib = null;
-                    if (w.base) repriceSince(w, w.base.at, 1);
+                    const n = repriceSince(w, 0, 1);
                     save(); renderAll();
-                } }) : null)));
+                    toastr.success(`배율을 ×1.00으로 되돌리고 기록 ${n}건을 다시 계산했어요.`, '크레딧 장부');
+                } }) : null,
+                el('button', { class: 'menu_button', text: '기록 다시 계산', title: '예전 배율로 계산된 기록을 지금 배율로 모두 다시 계산해요', onclick: async () => {
+                    if (!await ctx().Popup.show.confirm('기록 다시 계산', `남아 있는 기록 금액을 지금 배율(×${calibFactor(w).toFixed(2)})로 전부 다시 계산할까요? 예전에 잘못된 배율로 계산된 기록이 섞여 있을 때 써요.`)) return;
+                    const n = repriceSince(w, 0, calibFactor(w));
+                    save(); renderAll();
+                    toastr.success(n ? `기록 ${n}건을 다시 계산했어요.` : '바꿀 기록이 없었어요. 이미 모두 지금 배율이에요.', '크레딧 장부');
+                } }))));
     }
 }
 
@@ -2282,7 +2289,8 @@ function spendAfter(w, at) {
     for (const e of S.entries) {
         if (e.w !== w.id || e.t <= at || !Number.isFinite(e.cost) || !Number.isFinite(e.tokenCost)) continue;
         r.raw += e.tokenCost * rate;
-        r.adj += e.cost;
+        // Use today's factor: a record keeps the factor of the day it was made, which may have been wrong.
+        r.adj += e.costSrc === 'tokens' ? e.tokenCost * rate * calibFactor(w) : e.cost;
         r.calls++;
         if (e.est) r.approx++;
     }
@@ -2373,6 +2381,7 @@ async function calibrate(w) {
     resetBase(w, n, at);
     // Spend the console hasn't seen yet still comes off the balance.
     w.spentSinceBase = after.adj;
+    repriceSince(w, at, calibFactor(w));
     w.rawSinceBase = after.raw;
     w.estCalls = after.calls;
     w.estApprox = after.approx;
