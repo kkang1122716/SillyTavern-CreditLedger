@@ -2114,7 +2114,7 @@ function renderDiag() {
     const box = document.getElementById('cl_diag');
     if (!box) return;
     box.replaceChildren(
-        el('div', { class: 'cl-note', text: '자동 보정은 이렇게 동작해요: 지갑의 "잔액 보정"에 콘솔에서 본 실제 잔액을 넣으면, 지난 보정 이후 장부가 계산한 금액과 실제로 줄어든 금액을 비교해요. 차이만큼 다음 계산에 배율을 곱해요. 보정할수록 정확해지고, 충전·최근 사용·너무 큰 차이처럼 믿기 어려운 경우는 자동으로 건너뛰어요. 가장 정확한 건 "콘솔 사용액으로 보정"이에요: 콘솔 결제 보고서의 기간 비용과 같은 기간 장부를 바로 비교해서, 기준 잔액이 틀렸거나 충전이 있어도 맞출 수 있어요.' }),
+        el('div', { class: 'cl-note', text: '자동 보정은 이렇게 동작해요: 지갑의 "잔액 보정"에 콘솔에서 본 실제 잔액을 넣으면, 지난 보정 이후 장부가 계산한 금액과 실제로 줄어든 금액을 비교해요. 차이만큼 다음 계산에 배율을 곱해요. 보정할수록 정확해지고, 충전·최근 사용·너무 큰 차이처럼 믿기 어려운 경우는 자동으로 건너뛰어요. 가장 정확한 건 "콘솔 보고서로 맞추기"예요: 콘솔 결제 보고서의 날짜별 소계로 잔액과 배율을 한 번에 맞춰요. 처음 한 번 시작점(크레딧 받은 날·금액)을 넣으면, 다음부터는 지난번 이후 어제까지의 소계 하나만 넣으면 돼요.' }),
     );
     if (S.unpriced.length) box.append(el('div', { class: 'cl-note cl-warn-text', text: `⚠️ 단가표에 없는 모델: ${S.unpriced.join(', ')} → "단가표" 탭에서 추가하면 계산돼요.` }));
     const priced = S.wallets.filter(w => !TYPES[w.type]?.lookup);
@@ -2134,7 +2134,7 @@ function renderDiag() {
             ...lines.map(l => el('div', { class: 'cl-sub', text: l })),
             el('div', { class: 'cl-row' },
                 el('button', { class: 'menu_button', text: '잔액 보정', onclick: () => calibrate(w) }),
-                el('button', { class: 'menu_button', text: '콘솔 사용액으로 보정', title: '콘솔 결제 보고서의 기간 비용과 비교해서 배율을 맞춰요 (가장 정확)', onclick: () => calibrateByCost(w) }),
+                el('button', { class: 'menu_button', text: '콘솔 보고서로 맞추기', title: '콘솔 결제 보고서의 소계로 잔액과 배율을 한 번에 맞춰요 (가장 정확)', onclick: () => calibrateByCost(w) }),
                 f ? el('button', { class: 'menu_button', text: '보정 초기화', onclick: async () => {
                     if (!await ctx().Popup.show.confirm('보정 초기화', '배율을 ×1.00으로 되돌릴까요? 지난번 잔액 보정 이후 기록 금액도 단가표 그대로 다시 계산해요.')) return;
                     w.calib = null;
@@ -2235,6 +2235,7 @@ function renderWallets() {
                     class: 'menu_button', text: refreshing.has(w.id) ? '조회 중…' : '잔액 조회',
                     disabled: refreshing.has(w.id), onclick: () => refreshBalance(w.id, true),
                 }) : el('button', { class: 'menu_button', text: '잔액 보정', onclick: () => calibrate(w) }),
+                TYPES[w.type]?.lookup ? null : el('button', { class: 'menu_button', text: '콘솔 보고서로 맞추기', title: '콘솔 결제 보고서의 소계로 잔액과 배율을 한 번에 맞춰요', onclick: () => calibrateByCost(w) }),
                 el('button', { class: 'menu_button', text: '편집', onclick: () => openEditor(w) }),
                 el('button', { class: 'menu_button', text: '삭제', onclick: () => removeWallet(w) }),
                 modeSel),
@@ -2442,70 +2443,119 @@ function repriceSince(w, since, factor) {
     return n;
 }
 
+/**
+ * Reconcile with the console's cost report, a day at a time (Google billing days, US Pacific).
+ * The wallet keeps a checkpoint: the balance at the start of a billing day. Each time the user
+ * types the report's subtotal from that day to yesterday, the checkpoint moves to today's start:
+ * the balance is set from it, the correction factor is learned from the same days, and only
+ * records since today's start are taken off by the ledger.
+ */
 async function calibrateByCost(w) {
     const { Popup, POPUP_TYPE } = ctx();
     const unit = walletUnit(w);
     const today = ptYmd();
     const yest = ptYmd(billingDayStart() - 3600e3);
-    const back = (n) => { let d = today; for (let i = 0; i < n; i++) d = ptYmd(ptDayStart(d) - 3600e3); return d; };
-    const from = el('input', { class: 'text_pole cl-date', type: 'date', value: back(3) });
-    const to = el('input', { class: 'text_pole cl-date', type: 'date', value: yest, max: today });
-    const amount = el('input', { class: 'text_pole', type: 'text', inputmode: 'decimal', placeholder: `보고서의 소계 (${unit || '$'})` });
+    const firstDay = S.entries.find(e => e.w === w.id)?.t;
+    const okCp = (x) => x && /^\d{4}-\d{2}-\d{2}$/.test(x.day) && Number.isFinite(x.amount) ? x : null;
+    let cp = okCp(w.cp);
+    // Already reconciled through yesterday: redo the last one instead (e.g. to fix a typo).
+    const redo = !!(cp && cp.day > yest);
+    if (redo) {
+        cp = okCp(w.cpPrev);
+        if (!cp) { toastr.info('어제까지 이미 맞췄어요. 내일(구글 결제일 기준) 다시 해주세요.', '크레딧 장부'); return; }
+    }
+
+    const startDay = el('input', { class: 'text_pole cl-date', type: 'date', value: cp?.day || (firstDay ? ptYmd(firstDay) : yest), max: today });
+    const startAmt = el('input', { class: 'text_pole', type: 'text', inputmode: 'decimal', value: cp ? String(Math.round(cp.amount * 100) / 100) : '', placeholder: '예: 40000' });
+    const to = el('input', { class: 'text_pole cl-date', type: 'date', value: yest, max: yest });
+    const cost = el('input', { class: 'text_pole', type: 'text', inputmode: 'decimal', placeholder: `보고서의 소계 (${unit || '$'})` });
     const preview = el('div', { class: 'cl-note' });
+    const num = (v) => Number(String(v).replace(/[^0-9.\-]/g, ''));
+    const startBox = el('div', { class: 'cl-card' },
+        el('b', { text: redo ? '오늘 이미 맞췄어요 — 다시 맞추기' : cp ? '시작점 (지난번에 맞춘 곳)' : '처음 한 번만: 시작점' }),
+        el('div', { class: 'cl-note', text: redo
+            ? '어제까지 이미 맞췄어요. 숫자를 잘못 넣었다면 지난번과 같은 기간으로 다시 맞출 수 있어요.'
+            : cp
+            ? '지난번에 맞춘 날과 그날 시작 때 잔액이에요. 보통 고칠 필요 없어요.'
+            : '크레딧을 받은 날과 받은 금액을 넣어주세요 (콘솔 → 결제 → 크레딧에서 "원래 금액"). 또는 어떤 날짜와 그날 시작 때 남아 있던 금액이어도 돼요. 다음부터는 자동으로 채워져요.' }),
+        el('div', { class: 'cl-row' }, el('span', { text: '날짜' }), startDay),
+        el('label', { class: 'cl-field' }, el('span', { text: '그날 시작 때 잔액' }), startAmt));
     const upd = () => {
-        if (!from.value || !to.value || from.value > to.value) { preview.textContent = '날짜를 확인해주세요.'; return; }
-        const r = rawBetween(w, ptDayStart(from.value), ptDayStart(nextYmd(to.value)));
-        preview.textContent = `이 기간 장부 기록: ${r.calls}회, 단가표 그대로 ${fmt(r.raw, unit)}${r.complete ? '' : ' (오래된 기록 일부가 지워져서 모자랄 수 있어요)'}`;
+        const a = startDay.value;
+        const b = to.value;
+        if (!a || !b || a > b) { preview.textContent = '시작 날짜가 끝 날짜보다 늦어요. 끝 날짜는 어제까지만 고를 수 있어요.'; return; }
+        const r = rawBetween(w, ptDayStart(a), ptDayStart(nextYmd(b)));
+        const lines = [`이 기간 장부 기록: ${r.calls}회, 단가표 그대로 ${fmt(r.raw, unit)}${r.complete ? '' : ' (오래된 기록은 지워져서 일부만 있어요 — 잔액 계산엔 상관없어요)'}`];
+        const s0 = num(startAmt.value);
+        const c = num(cost.value);
+        if (String(startAmt.value).trim() && String(cost.value).trim() && Number.isFinite(s0) && Number.isFinite(c)) {
+            lines.push(`→ ${nextYmd(b)} 시작 때 잔액 ${fmt(s0 - c, unit)}`);
+        }
+        preview.replaceChildren(...lines.map(t => el('div', { text: t })));
     };
-    from.addEventListener('change', upd);
-    to.addEventListener('change', upd);
+    for (const i of [startDay, startAmt, to, cost]) { i.addEventListener('input', upd); i.addEventListener('change', upd); }
     upd();
     const box = el('div', { class: 'cl-root cl-help' },
-        el('h4', { text: `${w.name} — 콘솔 사용액으로 보정` }),
-        el('div', { class: 'cl-note', text: '구글 클라우드 콘솔 → 결제 → 보고서에서 같은 기간을 고르고 "소계" 금액을 넣어주세요. 프로모션 할인("기타 절감")은 단가표에 이미 들어 있어서 빠진 금액(소계)이 맞아요. 단, 무료 크레딧("크레딧" 칸)이 빠졌다면 그만큼은 다시 더해주세요. 잔액 비교와 달리 기준 잔액이 틀렸거나 충전이 있어도 정확해요.' }),
-        el('div', { class: 'cl-note', text: '날짜는 구글 결제일(미국 태평양 시간) 기준이에요. 콘솔은 늦게 반영되니 오늘은 빼고, 다 반영된 날까지만 고르세요.' }),
-        el('div', { class: 'cl-row' }, el('span', { text: '기간' }), from, el('span', { text: '~' }), to),
-        el('label', { class: 'cl-field' }, el('span', { text: '콘솔 보고서의 그 기간 소계 (무료 크레딧은 빼기 전)' }), amount),
+        el('h4', { text: `${w.name} — 콘솔 보고서로 맞추기` }),
+        el('div', { class: 'cl-note', text: '구글 콘솔 → 결제 → 보고서에서 아래와 같은 기간을 고르고 "소계"를 넣으면, 잔액과 보정 배율을 한 번에 맞춰요. 프로모션 할인("기타 절감")은 빠진 금액(소계)이 맞아요. 무료 크레딧("크레딧" 칸)이 빠졌다면 그만큼은 다시 더해주세요.' }),
+        el('div', { class: 'cl-note', text: '보고서는 날짜 단위라, 장부도 구글 결제일(미국 태평양 시간, 한국 시간 오후 4~5시에 날짜가 바뀜) 단위로 끊어서 비교해요. 오늘은 콘솔에 아직 다 안 잡혀서 어제까지만 넣고, 오늘 쓴 건 장부가 빼요.' }),
+        startBox,
+        el('div', { class: 'cl-row' }, el('b', { text: '보고서 기간' }), el('span', { text: '시작 날짜' }), el('span', { text: '~' }), to),
+        el('label', { class: 'cl-field' }, el('span', { text: '그 기간 소계' }), cost),
         preview);
-    const ok = await themedPopup(new Popup(box, POPUP_TYPE.CONFIRM, '', { okButton: '보정', cancelButton: '취소' })).show();
+    const ok = await themedPopup(new Popup(box, POPUP_TYPE.CONFIRM, '', { okButton: '맞추기', cancelButton: '취소', allowVerticalScrolling: true })).show();
     if (!ok) return;
-    const cost = Number(String(amount.value).replace(/[^0-9.\-]/g, ''));
-    if (!String(amount.value).trim() || !Number.isFinite(cost) || cost < 0) { toastr.warning('비용을 숫자로 입력해주세요.'); return; }
-    if (!from.value || !to.value || from.value > to.value) { toastr.warning('날짜를 확인해주세요.'); return; }
-    const start = ptDayStart(from.value);
-    const end = ptDayStart(nextYmd(to.value));
+
+    const s0 = num(startAmt.value);
+    const c = num(cost.value);
+    const a = startDay.value;
+    const b = to.value;
+    if (!String(startAmt.value).trim() || !Number.isFinite(s0)) { toastr.warning('시작점 잔액을 숫자로 입력해주세요.'); return; }
+    if (!String(cost.value).trim() || !Number.isFinite(c) || c < 0) { toastr.warning('소계를 숫자로 입력해주세요.'); return; }
+    if (!a || !b || a > b || b > yest) { toastr.warning('날짜를 확인해주세요. 끝 날짜는 어제까지예요.'); return; }
+
+    const start = ptDayStart(a);
+    const end = ptDayStart(nextYmd(b));
     const r = rawBetween(w, start, end);
+    // The ledger may not have been running on the first days (e.g. the day the credit was granted).
+    const firstRec = S.entries.find(e => e.w === w.id)?.t;
+    if (!firstRec || firstRec > start + 86400e3) r.complete = false;
     const lines = [
-        `기간: ${from.value} ~ ${to.value} (구글 결제일 기준)`,
-        `장부 계산 (단가표 그대로): ${fmt(r.raw, unit)} · ${r.calls}회`,
-        `콘솔 비용: ${fmt(cost, unit)}`,
+        `기간: ${a} ~ ${b} (구글 결제일 기준)`,
+        `콘솔 소계: ${fmt(c, unit)} · 장부 (단가표 그대로): ${fmt(r.raw, unit)}, ${r.calls}회`,
     ];
-    let why = '';
-    if (!r.complete) why = '그 기간의 오래된 기록 일부가 이미 지워져서 비교할 수 없어요. 더 최근 기간으로 해주세요.';
-    else if (r.calls < CALIB_MIN_CALLS || r.raw / rateOf(w) < CALIB_MIN_SPEND) why = `그 기간 기록이 너무 적어요 (${CALIB_MIN_CALLS}회 미만이거나 금액이 아주 작음). 기간을 늘려주세요.`;
-    else if (end > Date.now() - 6 * 3600e3) why = '끝 날짜가 너무 최근이에요. 콘솔에 아직 다 반영되지 않았을 수 있어서 보정하지 않았어요. 어제까지로 해주세요.';
-    const measured = r.raw > 0 ? cost / r.raw : NaN;
-    if (!why && Number.isFinite(measured)) {
-        lines.push(`오차: 단가표 기준 ${measured >= 1 ? '+' : ''}${Math.round((measured - 1) * 100)}%`);
-        if (measured < 0.2 || measured > 5) why = '차이가 5배 이상이에요. 같은 결제 계정의 다른 서비스 비용이 섞였거나, 기간·금액·지갑이 맞는지 확인해주세요. 보정하지 않았어요.';
-    }
-    if (why) {
-        lines.push(`ℹ️ ${why}`);
-    } else if (!S.autoCalib) {
-        lines.push(`자동 보정이 꺼져 있어요. 켜면 ×${measured.toFixed(2)}로 계산해요.`);
-    } else {
-        // The user gave a clean measurement: use it as is instead of blending with an older, possibly wrong factor.
-        const prev = calibFactor(w);
-        w.calib = { factor: measured, at: Date.now(), n: (w.calib?.n || 0) + 1, last: measured, by: 'cost' };
-        const since = Math.min(start, w.base?.at ?? start);
-        const n = repriceSince(w, since, measured);
-        lines.push(`✅ 보정 배율 ×${prev.toFixed(2)} → ×${measured.toFixed(2)}`);
-        if (n) lines.push(`${fmtWhen(since)} 이후 기록 ${n}건의 금액과 남은 잔액·오늘·이번 달·누적 사용액을 새 배율로 다시 계산했어요.`);
-        if (r.approx / r.calls > 0.3) lines.push(`⚠️ 기록의 ${Math.round(r.approx / r.calls * 100)}%가 토큰 수 추정(≈)이에요. 스트리밍을 켜면 더 정확해져요.`);
-        save();
-        renderAll();
-    }
-    ctx().Popup.show.text(`${w.name} 보정 결과`, `<div class="cl-report">${lines.map(l => `<p>${escapeHtml(l)}</p>`).join('')}</div>`);
+
+    // 1. Correction factor, from the same days — only when the ledger saw all of them.
+    const prev = calibFactor(w);
+    const measured = r.raw > 0 ? c / r.raw : NaN;
+    let factorNote = '';
+    if (!r.complete) factorNote = '그 기간 앞쪽은 장부에 기록이 없어서(장부를 쓰기 전이거나 오래돼서 지워짐) 배율은 비교하지 않았어요. 다음부터는 기간이 짧아서 배율도 맞춰요.';
+    else if (r.calls < CALIB_MIN_CALLS || r.raw / rateOf(w) < CALIB_MIN_SPEND) factorNote = '그 기간 기록이 적어서 배율은 그대로 뒀어요.';
+    else if (measured < 0.2 || measured > 5) factorNote = `장부와 5배 넘게 달라서 배율은 그대로 뒀어요 (같은 결제 계정의 다른 서비스 비용이 섞였거나 기간·지갑이 맞는지 확인해주세요).`;
+    else if (!S.autoCalib) factorNote = `자동 보정이 꺼져 있어서 배율은 그대로예요. 켜면 ×${measured.toFixed(2)}로 계산해요.`;
+    else w.calib = { factor: measured, at: Date.now(), n: (w.calib?.n || 0) + 1, last: measured, by: 'cost' };
+    if (Number.isFinite(measured) && r.complete && r.calls) lines.push(`오차: 단가표 기준 ${measured >= 1 ? '+' : ''}${Math.round((measured - 1) * 100)}%`);
+    lines.push(factorNote ? `ℹ️ ${factorNote}` : `✅ 보정 배율 ×${prev.toFixed(2)} → ×${calibFactor(w).toFixed(2)}`);
+
+    // 2. Balance: the start of the day after the range, then the ledger takes off what came since.
+    const bal = s0 - c;
+    resetBase(w, bal, end);
+    const after = spendAfter(w, end - 1);
+    w.rawSinceBase = after.raw;
+    w.estCalls = after.calls;
+    w.estApprox = after.approx;
+    const n = repriceSince(w, Math.min(start, end), calibFactor(w));
+    w.cpPrev = { day: a, amount: s0 };
+    w.cp = { day: nextYmd(b), amount: bal };
+    lines.push(`✅ ${nextYmd(b)} 시작 때 잔액 ${fmt(bal, unit)}`);
+    if (after.calls) lines.push(`그 뒤 장부 기록 ${after.calls}회(${fmt(w.spentSinceBase || 0, unit)})를 빼서, 지금 남은 잔액은 ~${fmt(remainingOf(w).value, unit)}이에요.`);
+    else lines.push(`그 뒤로는 기록이 없어서 지금 남은 잔액도 ${fmt(bal, unit)}이에요.`);
+    if (n) lines.push(`기록 ${n}건의 금액과 오늘·이번 달·누적 사용액도 새 배율로 다시 계산했어요.`);
+    lines.push(`다음엔 ${nextYmd(b)}부터 어제까지의 소계만 넣으면 돼요.`);
+    if (r.calls && r.approx / r.calls > 0.3) lines.push(`⚠️ 기록의 ${Math.round(r.approx / r.calls * 100)}%가 토큰 수 추정(≈)이에요. 스트리밍을 켜면 배율이 더 정확해져요.`);
+    save();
+    renderAll();
+    ctx().Popup.show.text(`${w.name} 맞춘 결과`, `<div class="cl-report">${lines.map(l => `<p>${escapeHtml(l)}</p>`).join('')}</div>`);
 }
 
 function showCalibReport(w, r, after) {
@@ -2518,7 +2568,7 @@ function showCalibReport(w, r, after) {
     if (r.measured) lines.push(`오차: 단가표 기준 ${r.measured >= 1 ? '+' : ''}${Math.round((r.measured - 1) * 100)}%`);
     const why = {
         topup: '충전·크레딧 추가가 있어서 이 구간은 비교에 못 써요. 잔액만 맞췄어요.',
-        badbase: '충전이 없었는데 잔액이 늘었다면, 지난번에 넣은 기준 잔액이 실제보다 낮았던 거예요 (예: 장부 추정치가 채워진 채로 저장됨). 이 구간은 비교에 못 써서 잔액만 맞췄어요. 배율이 틀린 것 같으면 진단·설정 탭의 "콘솔 사용액으로 보정"을 써주세요. 기준 잔액이 틀려도 정확하게 맞출 수 있어요.',
+        badbase: '충전이 없었는데 잔액이 늘었다면, 지난번에 넣은 기준 잔액이 실제보다 낮았던 거예요 (예: 장부 추정치가 채워진 채로 저장됨). 이 구간은 비교에 못 써서 잔액만 맞췄어요. 배율이 틀린 것 같으면 진단·설정 탭의 "콘솔 보고서로 맞추기"를 써주세요. 기준 잔액이 틀려도 정확하게 맞출 수 있어요.',
         small: `아직 사용량이 적어서(${CALIB_MIN_CALLS}회 또는 ${fmt(CALIB_MIN_SPEND * rateOf(w), unit)} 미만) 비교하기 일러요. 잔액만 맞춰뒀어요.`,
         recent: '기준 시각이 지금이고 그 직전 3시간 안에 사용 기록이 있어요. 구글 결제는 늦게 반영돼서 이번엔 자동 보정을 건너뛰고 잔액만 맞췄어요. 다음엔 기준 시각을 "구글 결제일 오늘 시작"처럼 다 반영된 시각으로 넣어주세요.',
         order: '기준 시각이 지난번 보정 시각보다 앞이라 비교할 수 없어요. 잔액만 맞췄어요.',
