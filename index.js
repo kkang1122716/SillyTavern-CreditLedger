@@ -3581,7 +3581,12 @@ function renderLogInner() {
     const cols = logCols();
     const tbl = el('table', { class: 'cl-table cl-log' },
         el('tr', {}, el('th', { class: 'cl-pick c-pick' }, allBox),
-            ...cols.map(k => el('th', { class: LOG_COLS[k].cls }, ...(k === 'cache' ? ['캐시 ', helpBtn('?')] : [LOG_COLS[k].head || LOG_COLS[k].label])))));
+            ...cols.map((k, i) => {
+                const th = el('th', { class: LOG_COLS[k].cls, 'data-col': k }, el('span', { class: 'cl-th-t' }, ...(k === 'cache' ? ['캐시 ', helpBtn('?')] : [LOG_COLS[k].head || LOG_COLS[k].label])));
+                if (logWidths[k]) th.style.width = `${logWidths[k]}px`;
+                if (i < cols.length - 1) th.append(resizeHandle(th, k));
+                return th;
+            })));
     for (const e of allRows) {
         const w = S.wallets.find(x => x.id === e.w);
         let cb = null;
@@ -3617,6 +3622,51 @@ function renderLogInner() {
         el('div', { class: 'cl-card cl-log-card' }, tbl),
         el('div', { class: 'cl-note', text: `≈ 표시는 응답에 토큰 수가 없어서 실리태번 토큰 계산기로 추정한 값이에요 (생각 토큰은 빠져요).${more}` }),
         el('div', { class: 'cl-note' }, '캐시: 🟢 = 입력 중 캐시로 읽힌 비율, ⚪ = 안 걸림, ? = 알 수 없음. ', helpBtn('캐시 설명 보기')));
+    // Widths saved on a wider screen must not push the table sideways here.
+    requestAnimationFrame(() => {
+        if (tbl.scrollWidth > tbl.parentElement.clientWidth + 2) for (const c of tbl.rows[0].cells) c.style.width = '';
+    });
+}
+
+// Column widths the user dragged, per device (a phone and a PC want different ones).
+let logWidths = {};
+try { logWidths = JSON.parse(localStorage.getItem('cl_log_widths') || '{}') || {}; } catch { /* */ }
+const saveLogWidths = () => { try { localStorage.setItem('cl_log_widths', JSON.stringify(logWidths)); } catch { /* */ } };
+
+function resizeHandle(th, key) {
+    const h = el('span', { class: 'cl-col-grip', title: '끌어서 칸 넓이 조절 · 두 번 누르면 원래대로' });
+    h.addEventListener('click', (ev) => ev.stopPropagation());
+    h.addEventListener('dblclick', (ev) => {
+        ev.stopPropagation();
+        delete logWidths[key]; saveLogWidths(); renderLog();
+    });
+    h.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const table = th.closest('table');
+        const ths = [...table.rows[0].cells];
+        // Fixed columns keep their width; the free ("flex") ones give up room, down to a floor.
+        const slack = ths.filter(c => c !== th && c.classList.contains('c-flex') && !c.style.width)
+            .reduce((a, c) => a + Math.max(0, c.getBoundingClientRect().width - 70), 0);
+        const startX = ev.clientX;
+        const startW = th.getBoundingClientRect().width;
+        const max = startW + slack;
+        h.setPointerCapture?.(ev.pointerId);
+        h.classList.add('cl-dragging');
+        const move = (e2) => { th.style.width = `${Math.round(Math.min(max, Math.max(32, startW + e2.clientX - startX)))}px`; };
+        const up = () => {
+            h.removeEventListener('pointermove', move);
+            h.removeEventListener('pointerup', up);
+            h.removeEventListener('pointercancel', up);
+            h.classList.remove('cl-dragging');
+            logWidths[key] = Math.round(th.getBoundingClientRect().width);
+            saveLogWidths();
+        };
+        h.addEventListener('pointermove', move);
+        h.addEventListener('pointerup', up);
+        h.addEventListener('pointercancel', up);
+    });
+    return h;
 }
 
 /** Rows opened to show details (kept across re-renders). */
@@ -3625,15 +3675,13 @@ const openRows = new Set();
 const walletText = (e, w) => w ? w.name : `지갑 없음 (${e.host ? maskHost(e.host) : e.src || '?'})`;
 const tokText = (e) => `${fmtTok(e.in)}/${fmtTok(e.out)}${e.think ? `(${fmtTok(e.think)})` : ''}${e.est ? '≈' : ''}`;
 
-function shortOrigin(e) {
-    if (S.showChat && e.chat) return `💬 ${e.chat}`;
-    return extLabel(e);
-}
+const fullOrigin = (e) => originText(e, { ...S, showChat: true, showExt: true, showGen: true, showModel: false }) || '—';
 
 const LOG_COLS = {
     time: { label: '시간', cls: 'c-time', cell: (e, w, today) => el('td', { class: 'c-time', text: timeText(e.t, today) }) },
     wallet: { label: '지갑', cls: 'c-wallet', cell: (e, w) => el('td', { class: `c-wallet${w ? '' : ' cl-warn-text'}`, text: w ? w.name : '없음', title: walletText(e, w) }) },
-    orig: { label: '사용처', cls: 'c-orig c-flex', cell: (e) => el('td', { class: `c-orig c-flex${isUnknown(e) ? ' cl-warn-text' : ''}`, text: shortOrigin(e) }) },
+    orig: { label: '사용처 (채팅·확장·종류 전부)', head: '사용처', cls: 'c-orig c-flex', cell: (e) => el('td', { class: `c-orig c-flex${isUnknown(e) ? ' cl-warn-text' : ''}`, text: fullOrigin(e), title: fullOrigin(e) }) },
+    ext: { label: '확장 (보낸 곳만)', head: '확장', cls: 'c-ext', cell: (e) => el('td', { class: `c-ext${isUnknown(e) ? ' cl-warn-text' : ''}`, text: extLabel(e), title: extLabel(e) }) },
     model: { label: '모델', cls: 'c-model c-flex', cell: (e) => el('td', { class: 'c-model c-flex', text: e.model || '—' }) },
     tok: { label: '입력/출력(생각)', head: '입력/출력(생각)', cls: 'c-tok c-flex', cell: (e) => el('td', { class: 'c-tok c-flex', text: e.err ? '—' : tokText(e) }) },
     cache: { label: '캐시', cls: 'c-cache', cell: (e) => el('td', { class: 'c-cache' }, e.err ? '—' : cacheBadge(e)) },
@@ -3652,7 +3700,7 @@ function entryDetail(e, w) {
     const d = new Date(e.t);
     const lines = [
         ['시간', d.toLocaleString([], { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })],
-        ['사용처', originText(e, { ...S, showChat: true, showExt: true, showGen: true, showModel: false }) || '—'],
+        ['사용처', fullOrigin(e)],
         ['모델', e.model || '—'],
         ['지갑', walletText(e, w)],
     ];
@@ -3695,10 +3743,12 @@ async function pickLogCols() {
     draw();
     const box = el('div', { class: 'cl-root cl-help' },
         el('h4', { text: '사용 기록에 보일 칸' }),
-        el('div', { class: 'cl-note', text: '체크한 칸만 위에서부터 왼쪽→오른쪽 순서로 보여요. 안 보이는 내용은 줄을 누르면 펼쳐져요. 칸이 많으면 좁은 화면에서 글자가 잘려요(…).' }),
+        el('div', { class: 'cl-note', text: '체크한 칸만 위에서부터 왼쪽→오른쪽 순서로 보여요. 안 보이는 내용은 줄을 누르면 펼쳐져요. 칸 넓이는 표 머리글의 칸 경계선을 끌어서 바꿀 수 있고, 그 기기에 저장돼요 (경계선을 두 번 누르면 원래대로).' }),
         list,
-        el('div', { class: 'cl-row' }, el('button', { type: 'button', class: 'menu_button cl-mini', text: '기본값으로', onclick: () => {
-            order = ['wallet', 'tok', 'cache', 'cost', 'time', 'orig', 'model'];
+        el('div', { class: 'cl-row' }, el('button', { type: 'button', class: 'menu_button cl-mini', text: '칸 넓이만 원래대로', onclick: () => { logWidths = {}; saveLogWidths(); toastr.info('저장하면 표에 적용돼요.'); } }),
+        el('button', { type: 'button', class: 'menu_button cl-mini', text: '기본값으로', onclick: () => {
+            order = ['wallet', 'tok', 'cache', 'cost', 'time', 'orig', 'ext', 'model'];
+            logWidths = {}; saveLogWidths();
             on.clear(); ['wallet', 'tok', 'cache', 'cost'].forEach(k => on.add(k)); draw();
         } })));
     const ok = await themedPopup(new Popup(box, POPUP_TYPE.CONFIRM, '', { okButton: '저장', cancelButton: '취소' })).show();
