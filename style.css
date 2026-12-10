@@ -180,3 +180,73 @@
     .cl-root table.cl-resp td:empty { display: none; }
     .cl-root table.cl-resp tr:hover { background: none; }
 }
+
+/* 1.2.8: compact log table (PC: one line per record; phones: 3-line cards) */
+.cl-root .cl-log-card { padding: 4px 8px; }
+.cl-root table.cl-log { table-layout: fixed; width: 100%; margin: 0; }
+.cl-root table.cl-log th, .cl-root table.cl-log td { vertical-align: middle; overflow: hidden; }
+.cl-root table.cl-log .c-pick { width: 1.8em; }
+.cl-root table.cl-log .c-time { width: 6.6em; white-space: nowrap; }
+.cl-root table.cl-log .c-model { width: 8.5em; white-space: nowrap; text-overflow: ellipsis; }
+.cl-root table.cl-log .c-tok { width: 6.8em; white-space: nowrap; text-overflow: ellipsis; }
+.cl-root table.cl-log .c-cache { width: 4.4em; white-space: nowrap; }
+.cl-root table.cl-log .c-cost { width: 7.5em; white-space: nowrap; text-overflow: ellipsis; text-align: right; }
+.cl-root table.cl-log th.c-cost { text-align: right; }
+.cl-root table.cl-log .c-orig { position: relative; }
+.cl-root .cl-o1, .cl-root .cl-o2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cl-root .cl-o2 { font-size: 0.88em; opacity: 0.6; }
+.cl-root .cl-o3 { position: absolute; right: 2px; top: 50%; transform: translateY(-50%); display: flex; gap: 4px; }
+.cl-root .cl-o3 .cl-mini { margin: 0 !important; }
+.cl-root .cl-o3 .cl-quiet { opacity: 0; transition: opacity 0.1s; }
+.cl-root table.cl-log tr:hover .cl-o3 .cl-quiet, .cl-root .cl-o3 .cl-quiet:focus { opacity: 0.8; }
+.cl-root table.cl-log tr:has(.cl-who) .cl-o1, .cl-root table.cl-log tr:has(.cl-who) .cl-o2 { padding-right: 5.5em; }
+
+/* 1.2.8: summary tab */
+.cl-root .cl-sumlist { padding: 4px 10px; }
+.cl-root .cl-sumrow { display: grid; grid-template-columns: minmax(0, 1fr) auto auto 3em; gap: 2px 12px; align-items: baseline; padding: 6px 0 4px; font-variant-numeric: tabular-nums; }
+.cl-root .cl-sumrow .cl-sl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.cl-root .cl-sumrow .cl-sn { font-size: 0.82em; opacity: 0.65; white-space: nowrap; }
+.cl-root .cl-sumrow .cl-sv { white-space: nowrap; }
+.cl-root .cl-sumrow .cl-sp { font-size: 0.82em; opacity: 0.65; text-align: right; }
+.cl-root .cl-sumrow .cl-sbar { grid-column: 1 / -1; height: 3px; border-radius: 2px; background: color-mix(in srgb, var(--SmartThemeBodyColor) 8%, transparent); overflow: hidden; }
+.cl-root .cl-sumrow .cl-sbar > i { display: block; height: 100%; background: var(--cl-accent); opacity: 0.7; }
+.cl-root .cl-sumrow-sub { padding-left: 1.4em; }
+.cl-root .cl-sumrow-sub .cl-sl { font-weight: normal; }
+.cl-root .cl-sumrow-sub .cl-sbar > i { opacity: 0.4; }
+.cl-root details.cl-sumdet { border-bottom: 1px solid var(--cl-line); }
+.cl-root details.cl-sumdet:last-child { border-bottom: none; }
+.cl-root details.cl-sumdet > summary { list-style: none; cursor: pointer; opacity: 1; font-size: 1em; margin: 0; }
+.cl-root details.cl-sumdet > summary::-webkit-details-marker { display: none; }
+.cl-root details.cl-sumdet > summary .cl-sl::before { content: '▸ '; opacity: 0.5; }
+.cl-root details.cl-sumdet[open] > summary .cl-sl::before { content: '▾ '; }
+.cl-root details.cl-sumdet[open] { padding-bottom: 6px; }
+
+@media (max-width: 700px) {
+    .cl-root table.cl-log, .cl-root table.cl-log tbody { display: block; }
+    .cl-root table.cl-log tr:first-child { display: flex; padding: 4px 0; border-bottom: 1px solid var(--cl-line); }
+    .cl-root table.cl-log tr:first-child th { display: none; border: none; }
+    .cl-root table.cl-log tr:first-child th.c-pick { display: block; width: auto; }
+    .cl-root table.cl-log tr:first-child th.c-pick::after { content: ' 전체 체크'; font-weight: normal; }
+    .cl-root table.cl-log tr:not(:first-child) {
+        display: grid;
+        grid-template-columns: 1.6em minmax(0, 1fr) auto auto;
+        grid-template-areas: "pick time time cost" "pick orig orig orig" "pick model tok cache";
+        gap: 1px 8px; padding: 7px 0; border-bottom: 1px solid var(--cl-line);
+    }
+    .cl-root table.cl-log tr:last-child { border-bottom: none; }
+    .cl-root table.cl-log td { display: block; width: auto !important; border: none; padding: 0; }
+    .cl-root table.cl-log td.c-pick { grid-area: pick; }
+    .cl-root table.cl-log td.c-time { grid-area: time; font-weight: 600; }
+    .cl-root table.cl-log td.c-cost { grid-area: cost; }
+    .cl-root table.cl-log td.c-orig { grid-area: orig; }
+    .cl-root table.cl-log td.c-model { grid-area: model; opacity: 0.7; font-size: 0.92em; }
+    .cl-root table.cl-log td.c-tok { grid-area: tok; opacity: 0.7; font-size: 0.92em; }
+    .cl-root table.cl-log td.c-cache { grid-area: cache; }
+    .cl-root .cl-o3 .cl-quiet { opacity: 0.6; }
+    .cl-root .cl-sumrow { grid-template-columns: minmax(0, 1fr) auto 2.6em; }
+    .cl-root .cl-sumrow .cl-sn { grid-column: 1; grid-row: 2; }
+    .cl-root .cl-sumrow .cl-sbar { grid-row: 3; }
+}
+
+/* 1.2.8: the manager window uses the screen, not just the chat column */
+@media (min-width: 701px) { .popup.cl-win-popup { width: min(1120px, 94vw) !important; max-width: none !important; } }

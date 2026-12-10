@@ -10,7 +10,7 @@
 const MODULE = 'creditLedger';
 const PLUGIN = '/api/plugins/credit-ledger';
 const GEN_PATH = '/api/backends/chat-completions/generate';
-const MAX_ENTRIES = 800;
+const MAX_ENTRIES = 1000;
 const MAX_ERRORS = 200;
 const DAILY_KEEP_DAYS = 62;
 const LOG_ROWS = 200;
@@ -61,6 +61,8 @@ const defaultSettings = Object.freeze({
     pricesVersion: PRICES_VERSION,
     entries: [],
     errors: [],
+    archive: null,
+    logHole: 0,
     unpriced: [],
     originRules: [],
     budgetCur: '₩',
@@ -104,6 +106,8 @@ function settings() {
         w.totalSpent = Object.values(w.daily || {}).reduce((a, v) => a + (Number(v) || 0), 0);
         w.totalSince = days.length ? new Date(`${days[0]}T00:00:00`).getTime() : Date.now();
     }
+    // 1.2.8: the old log dropped its oldest records once full.
+    if (!s.logHole && (s.entries || []).length >= 800) s.logHole = s.entries[0].t - 1;
     // 1.2.3: key names saved before may hold more of the key than intended
     // (ST shows full values when key exposure is on) — re-mask them.
     if ((s.keyMaskV || 0) < 1) {
@@ -133,8 +137,189 @@ function safeLabel(l) {
     const masked = t.replace(/[A-Za-z0-9_\-]{24,}/g, '•••');
     return masked.length > 40 ? masked.slice(0, 39) + '…' : masked;
 }
-const save = () => ctx().saveSettingsDebounced();
+const save = () => { ctx().saveSettingsDebounced(); scheduleData(); };
 const uid = () => Math.random().toString(36).slice(2, 10);
+
+// ------------------------------------------------------------ log storage
+//
+// The request log lives in its own file in the user's data folder
+// (data/<user>/user/files/credit-ledger-data.json), not in settings.json:
+// SillyTavern re-sends the whole settings.json on every settings change, so a
+// big log there slows everything down. Wallets, balances and prices stay in
+// settings. If the file can't be used, everything stays in settings as before.
+
+const DATA_FILE = 'credit-ledger-data.json';
+const DATA_SAVE_MS = 1500;
+const LOG_KEYS = ['entries', 'errors', 'archive', 'logHole'];
+let dataState = 'loading'; // loading | file | legacy
+let dataTimer = null;
+let dataSig = '';
+let dataBytes = 0;
+
+const emptyArchive = () => ({ names: [], wallets: {}, days: {} });
+
+/** Empty fields are dropped from the file; the code treats missing and empty the same. */
+const SPARSE_KEYS = new Set(['chat', 'chatId', 'ext', 'keyId', 'host', 'think', 'cached', 'est', 'direct', 'extBy', 'kl', 'cancel']);
+function compactEntry(e) {
+    const o = {};
+    for (const k in e) if (!(SPARSE_KEYS.has(k) && !e[k])) o[k] = e[k];
+    return o;
+}
+
+function setLogKeysHidden(hidden) {
+    for (const k of LOG_KEYS) {
+        const v = S[k];
+        delete S[k];
+        if (hidden) Object.defineProperty(S, k, { value: v, writable: true, enumerable: false, configurable: true });
+        else S[k] = v;
+    }
+}
+
+function toBase64(str) {
+    const bytes = new TextEncoder().encode(str);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+}
+
+function strSig(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 16777619);
+    return `${str.length}:${h >>> 0}`;
+}
+
+async function writeData(force = false) {
+    clearTimeout(dataTimer);
+    dataTimer = null;
+    if (dataState !== 'file') return false;
+    const body = JSON.stringify({ v: 1, at: Date.now(), logHole: S.logHole || 0, entries: S.entries.map(compactEntry), errors: S.errors, archive: S.archive });
+    const sig = strSig(body);
+    if (!force && sig === dataSig) return true;
+    try {
+        const r = await fetch('/api/files/upload', {
+            method: 'POST',
+            headers: ctx().getRequestHeaders(),
+            body: JSON.stringify({ name: DATA_FILE, data: toBase64(body) }),
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        dataSig = sig;
+        dataBytes = body.length;
+        return true;
+    } catch (e) {
+        console.warn('[credit-ledger] could not save the log file', e);
+        scheduleData();
+        return false;
+    }
+}
+
+function scheduleData() {
+    if (dataState !== 'file' || dataTimer) return;
+    dataTimer = setTimeout(() => writeData(), DATA_SAVE_MS);
+}
+
+function mergeById(a, b) {
+    const m = new Map();
+    for (const x of [...(a || []), ...(b || [])]) if (x?.id && !m.has(x.id)) m.set(x.id, x);
+    return [...m.values()].sort((x, y) => x.t - y.t);
+}
+
+/** Loads the log file and moves an old log out of settings.json into it. */
+async function loadData() {
+    let file = null;
+    try {
+        const r = await fetch(`/user/files/${DATA_FILE}?t=${Date.now()}`, { cache: 'no-store' });
+        if (r.status === 404) file = {};
+        else if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        else file = await r.json();
+        if (!file || typeof file !== 'object') throw new Error('bad file');
+    } catch (e) {
+        console.warn('[credit-ledger] log file unavailable, keeping the log in settings', e);
+        dataState = 'legacy';
+        return;
+    }
+    // Union: the file, plus anything still in settings (an older version, or requests made while loading).
+    S.entries = mergeById(file.entries, S.entries);
+    S.errors = mergeById(file.errors, S.errors).slice(-MAX_ERRORS);
+    S.archive = file.archive?.days ? file.archive : (S.archive?.days ? S.archive : emptyArchive());
+    S.logHole = Math.max(Number(file.logHole) || 0, Number(S.logHole) || 0);
+    trimLog();
+    dataState = 'file';
+    if (await writeData(true)) {
+        setLogKeysHidden(true);
+        ctx().saveSettingsDebounced();
+    } else {
+        dataState = 'legacy';
+    }
+    renderAll();
+}
+
+// ------------------------------------------------------------ archive (totals that outlive the log)
+//
+// Records removed from the log (deleted, or the oldest when it is full) are
+// folded into per-day totals by wallet, sender, chat and model, so summaries
+// and balances don't change when records go.
+
+let archIdx = null;
+function nameId(name) {
+    const a = S.archive;
+    if (!archIdx || archIdx.src !== a) archIdx = { src: a, map: new Map(a.names.map((n, i) => [n, i])) };
+    let i = archIdx.map.get(name);
+    if (i === undefined) { i = a.names.push(name) - 1; archIdx.map.set(name, i); }
+    return i;
+}
+
+const originKey = (e) => `${e.ext || ''}\u0001${e.gen || ''}\u0001${e.direct ? 1 : 0}${e.extBy === 'rule' ? '\u0001r' : ''}`;
+function parseOrigin(k) {
+    const [ext, gen, direct, by] = String(k).split('\u0001');
+    return { ext, gen, direct: direct === '1', extBy: by === 'r' ? 'rule' : '' };
+}
+
+function archiveEntries(list) {
+    if (!list.length) return;
+    if (!S.archive?.days) S.archive = emptyArchive();
+    for (const e of list) {
+        const day = dayKey(e.t);
+        const rows = (S.archive.days[day] ||= []);
+        const ids = [nameId(e.w || ''), nameId(originKey(e)), nameId(e.chat || ''), nameId(e.model || '')];
+        let row = rows.find(r => r[0] === ids[0] && r[1] === ids[1] && r[2] === ids[2] && r[3] === ids[3]);
+        if (!row) rows.push(row = [...ids, 0, 0, 0, 0, 0, 0]);
+        const v = entryValue(e);
+        row[4]++;
+        if (v === null) row[6]++; else row[5] += v;
+        row[7] += e.in || 0;
+        row[8] += (e.out || 0) + (e.think || 0);
+        row[9] += e.cached || 0;
+        const w = e.w ? S.wallets.find(x => x.id === e.w) : null;
+        if (w) {
+            S.archive.wallets[w.id] = { name: w.name, unit: walletUnit(w), rate: rateOf(w) };
+            // What came off the balance since the reference balance must keep coming off.
+            if (w.base && e.t >= w.base.at && Number.isFinite(e.cost) && Number.isFinite(e.tokenCost)) w.baseCarry = (w.baseCarry || 0) + e.cost;
+        }
+        S.logHole = Math.max(S.logHole || 0, e.t);
+    }
+}
+
+/** Keeps the log at MAX_ENTRIES; the overflow goes into the archive. */
+function trimLog() {
+    const over = S.entries.length - MAX_ENTRIES;
+    if (over > 0) archiveEntries(S.entries.splice(0, over));
+}
+
+/** True when no record after `at` has been removed from the log. */
+const logCompleteAfter = (at) => (S.logHole || 0) <= at;
+
+function deleteEntries(pred) {
+    const gone = [];
+    const keep = [];
+    for (const e of S.entries) (pred(e) ? gone : keep).push(e);
+    if (!gone.length) return 0;
+    archiveEntries(gone);
+    S.entries = keep;
+    for (const e of gone) { picked.delete(e.id); cacheSnips.delete(e.id); }
+    save();
+    renderAll();
+    return gone.length;
+}
 
 function dayKey(t = Date.now()) {
     const d = new Date(t);
@@ -1510,7 +1695,7 @@ function record(meta, usage, estimated) {
         if (S.unpriced.length > 20) S.unpriced.shift();
     }
     S.entries.push(entry);
-    if (S.entries.length > MAX_ENTRIES) S.entries.splice(0, S.entries.length - MAX_ENTRIES);
+    trimLog();
     save();
     if (w && lookup && w.auto !== false && pluginOk) scheduleRefresh(w, AUTO_DELAY_MS);
     else if (w && lookup && pluginOk === false) entry.costSrc = 'nolookup';
@@ -1764,6 +1949,7 @@ const WINDOW_HTML = `
   <button class="menu_button cl-tab" data-tab="wallets">지갑</button>
   <button class="menu_button cl-tab" data-tab="links">연결 관리</button>
   <button class="menu_button cl-tab" data-tab="log">사용 기록</button>
+  <button class="menu_button cl-tab" data-tab="sum">모아보기</button>
   <button class="menu_button cl-tab" data-tab="keys">키별 보기</button>
   <button class="menu_button cl-tab" data-tab="cache">캐시 분석</button>
   <button class="menu_button cl-tab" data-tab="who">보낸 곳 찾기<span class="cl-who-count"></span></button>
@@ -1787,6 +1973,9 @@ const WINDOW_HTML = `
 </section>
 <section data-pane="log" hidden>
   <div id="cl_log"></div>
+</section>
+<section data-pane="sum" hidden>
+  <div id="cl_sum"></div>
 </section>
 <section data-pane="keys" hidden>
   <div id="cl_keys"></div>
@@ -1816,6 +2005,10 @@ const WINDOW_HTML = `
     ${ORIGIN_OPTS_HTML}
     <label class="checkbox_label"><input class="cl-opt" data-opt="autoCalib" type="checkbox"> 자동 보정</label>
     <label class="checkbox_label"><input class="cl-opt" data-opt="countCancelled" type="checkbox"> 답이 오기 전에 취소한 요청도 잔액에서 빼기 (입력 토큰 추정)</label>
+  </div>
+  <div class="cl-section">
+    <b>기록 관리</b>
+    <div id="cl_data"></div>
   </div>
   <div class="cl-section">
     <b>화면 테마</b>
@@ -1944,6 +2137,7 @@ function selectTab(tab) {
     if (tab === 'prices') renderPrices();
     if (tab === 'keys') refreshActiveKeys().then(() => { renderKeys(); labelTables(document.getElementById('cl_keys')); });
     if (tab === 'cache') renderCacheLab();
+    if (tab === 'sum') renderSum();
     if (tab === 'links') refreshActiveKeys().then(renderLinks);
     labelTables(document.querySelector('.cl-window'));
     try { document.querySelector('.cl-window .cl-tab-on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* */ }
@@ -2257,6 +2451,7 @@ const CALIB_RECENT_MS = 3 * 60 * 60 * 1000;
 
 function resetBase(w, amount, at = Date.now()) {
     w.base = { amount, at };
+    w.baseCarry = 0;
     w.spentSinceBase = 0;
     w.rawSinceBase = 0;
     w.estCalls = 0;
@@ -2294,8 +2489,8 @@ function spendAfter(w, at) {
         r.calls++;
         if (e.est) r.approx++;
     }
-    // Entries are capped; if the oldest kept one is newer than `at`, some may be gone.
-    r.complete = S.entries.length < MAX_ENTRIES || !S.entries.length || S.entries[0].t <= at;
+    // Records can be deleted or pushed out of the log; then some spend after `at` is missing.
+    r.complete = logCompleteAfter(at);
     return r;
 }
 
@@ -2426,7 +2621,7 @@ function rawBetween(w, from, to) {
         r.calls++;
         if (e.est) r.approx++;
     }
-    r.complete = S.entries.length < MAX_ENTRIES || !S.entries.length || S.entries[0].t <= from;
+    r.complete = logCompleteAfter(from - 1);
     return r;
 }
 
@@ -2447,7 +2642,7 @@ function repriceSince(w, since, factor) {
     }
     if (w.base) {
         // Same rule as chargeTokens: only records from the reference time on count against the balance.
-        w.spentSinceBase = S.entries.filter(e => e.w === w.id && e.t >= w.base.at && Number.isFinite(e.cost) && Number.isFinite(e.tokenCost)).reduce((a, e) => a + e.cost, 0);
+        w.spentSinceBase = (w.baseCarry || 0) + S.entries.filter(e => e.w === w.id && e.t >= w.base.at && Number.isFinite(e.cost) && Number.isFinite(e.tokenCost)).reduce((a, e) => a + e.cost, 0);
     }
     return n;
 }
@@ -2982,7 +3177,6 @@ async function openEditor(existing, preset) {
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
-let summaryBy = 'ext';
 
 // ------------------------------------------------------- period filtering
 
@@ -2998,8 +3192,10 @@ const PERIODS = [
     ['yest', '어제'],
     ['d7', '최근 7일'],
     ['d30', '최근 30일'],
+    ['d90', '최근 90일'],
     ['month', '이번 달'],
     ['lastmonth', '지난달'],
+    ['year', '올해'],
     ['all', '전체'],
     ['custom', '직접 고르기'],
 ];
@@ -3018,6 +3214,8 @@ function periodRange() {
         case 'yest': return { from: shiftDay(-1), to: shiftDay(-1) };
         case 'd7': return { from: shiftDay(-6), to: today };
         case 'd30': return { from: shiftDay(-29), to: today };
+        case 'd90': return { from: shiftDay(-89), to: today };
+        case 'year': return { from: today.slice(0, 4) + '-01-01', to: today };
         case 'month': return { from: today.slice(0, 7) + '-01', to: today };
         case 'lastmonth': {
             const now = new Date();
@@ -3068,18 +3266,25 @@ function sumText(s) {
 /** Per-wallet spend across the chosen period, taken from the daily totals. */
 function periodSpend(w) {
     const { from, to } = periodRange();
+    const inR = (k) => (!from || k >= from) && (!to || k <= to);
+    const daily = w.daily || {};
     let sum = 0;
-    for (const [k, v] of Object.entries(w.daily || {})) {
-        if ((from && k < from) || (to && k > to)) continue;
-        sum += v;
-    }
+    for (const [k, v] of Object.entries(daily)) if (inR(k)) sum += v;
+    // The daily table keeps ~2 months; older days come from the log and the archive.
+    const oldest = Object.keys(daily).sort()[0] || '9999-99-99';
+    if (!from || from < oldest) for (const r of summaryRows()) if (r.w === w.id && r.day < oldest && inR(r.day)) sum += r.cost;
     return sum;
 }
 
 function periodBar(onChange) {
     const sel = el('select', { class: 'text_pole cl-cur' },
         ...PERIODS.map(([v, t]) => el('option', { value: v, text: t, selected: period === v })));
-    sel.addEventListener('change', () => { period = sel.value; try { localStorage.setItem('cl_period', period); } catch { /* */ } onChange(); });
+    sel.addEventListener('change', () => {
+        period = sel.value;
+        try { localStorage.setItem('cl_period', period); } catch { /* */ }
+        if (period === 'custom' && !customFrom && !customTo) { customFrom = shiftDay(-29); customTo = dayKey(); }
+        onChange();
+    });
     const row = el('div', { class: 'cl-row' }, el('b', { text: '기간' }), sel);
     if (period === 'custom') {
         const a = el('input', { type: 'date', class: 'text_pole cl-date', value: customFrom });
@@ -3167,40 +3372,6 @@ function cacheBadge(e) {
     return el('button', { type: 'button', class: 'cl-cache cl-cache-miss cl-cache-btn', text: '⚪ 왜?', title: '캐시가 왜 안 걸렸는지 보기', onclick: () => showCacheDiagnosis(e) });
 }
 
-/** This month's spend grouped by where it came from (or by chat). */
-/** Spend over the chosen period, grouped by where it came from (or by chat). */
-function renderOriginSummary() {
-    const groups = new Map();
-    for (const e of periodEntries()) {
-        if (!e.w) continue;
-        const w = S.wallets.find(x => x.id === e.w);
-        if (!w) continue;
-        const label = summaryBy === 'chat' ? (e.chat || '(채팅 밖)') : summaryBy === 'gen' ? (GEN_TYPES[e.gen] || '알 수 없음') : extLabel(e);
-        const unit = walletUnit(w);
-        const k = `${label}|${unit}`;
-        const g = groups.get(k) || { label, unit, n: 0, sum: 0, unknown: 0 };
-        g.n++;
-        const v = entryValue(e);
-        if (v === null) g.unknown++; else g.sum += v;
-        groups.set(k, g);
-    }
-    const sel = el('select', { class: 'text_pole cl-cur' },
-        el('option', { value: 'ext', text: '보낸 곳별', selected: summaryBy === 'ext' }),
-        el('option', { value: 'chat', text: '채팅별', selected: summaryBy === 'chat' }),
-        el('option', { value: 'gen', text: '생성 종류별', selected: summaryBy === 'gen' }));
-    sel.addEventListener('change', () => { summaryBy = sel.value; renderLog(); });
-    const list = [...groups.values()].sort((a, b) => b.sum - a.sum);
-    const tbl = el('table', { class: 'cl-table' },
-        el('tr', {}, ...['사용처', '횟수', '합계'].map(h => el('th', { text: h }))),
-        ...list.map(g => el('tr', {},
-            el('td', { text: g.label }),
-            el('td', { text: String(g.n) }),
-            el('td', { text: `${fmt(g.sum, g.unit)}${g.unknown ? ` (+${g.unknown}회 금액 모름)` : ''}` }))));
-    return el('div', { class: 'cl-card' },
-        el('div', { class: 'cl-row' }, el('b', { text: `${periodLabel()} 사용처별 합계` }), sel),
-        list.length ? tbl : el('div', { class: 'cl-note', text: `${periodLabel()} 기록이 없어요.` }),
-        el('div', { class: 'cl-note', text: `최근 ${MAX_ENTRIES}건 기록 기준이에요. "보낸 곳"은 요청을 보낸 코드를 거슬러 찾은 거라, 다른 확장을 거쳐 부르면 중간 확장 이름이 나올 수 있어요.` }));
-}
 function isUnknown(e) {
     return !e.ext && !!e.gen && !['normal', 'swipe', 'regenerate', 'continue', 'impersonate'].includes(e.gen);
 }
@@ -3279,7 +3450,7 @@ function logViewBar() {
 
 function timeText(t, today = dayKey()) {
     const d = new Date(t);
-    return (dayKey(t) === today ? '' : `${d.getMonth() + 1}/${d.getDate()} `) + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return (dayKey(t) === today ? '' : `${d.getMonth() + 1}/${d.getDate()} `) + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 }
 
 function walletCell(e, w) {
@@ -3330,17 +3501,16 @@ function renderErrorLog(box) {
     box.append(el('div', { class: 'cl-card' }, el('div', { class: 'cl-scroll' }, tbl)));
 }
 
-function errorRow(e, today) {
+function errorRow(e, today, multiWallet) {
     const w = S.wallets.find(x => x.id === e.w);
     return el('tr', { class: 'cl-err-row' },
-        el('td', { class: 'cl-pick' }),
-        el('td', { text: timeText(e.t, today), class: 'cl-nowrap' }),
-        el('td', {}, walletCell(e, w)),
-        el('td', { text: originText(e, { ...S, showModel: false }) || '—' }),
-        el('td', { text: e.model || '—', class: 'cl-model' }),
-        el('td', { text: '—' }),
-        el('td', { text: '—' }),
-        el('td', { class: 'cl-err-cell', text: `⚠️ ${errLabel(e.err)}`, title: `${(ERR_KINDS[e.err] || ERR_KINDS.other)[1]}${e.msg ? `\n${e.msg}` : ''}` }));
+        el('td', { class: 'cl-pick c-pick' }),
+        el('td', { class: 'c-time', text: timeText(e.t, today) }),
+        el('td', { class: 'c-orig' }, ...originCell(e, w, multiWallet)),
+        el('td', { class: 'c-model', text: e.model || '—', title: e.model || '' }),
+        el('td', { class: 'c-tok', text: '—' }),
+        el('td', { class: 'c-cache', text: '—' }),
+        el('td', { class: 'c-cost cl-err-cell', text: `⚠️ ${errLabel(e.err)}`, title: `${(ERR_KINDS[e.err] || ERR_KINDS.other)[1]}${e.msg ? `\n${e.msg}` : ''}` }));
 }
 
 /** Wallet card line: failed requests in the period (no charge). */
@@ -3352,24 +3522,31 @@ function errorLine(w) {
         el('button', { class: 'cl-help-btn', type: 'button', text: '보기', onclick: () => { setLogView('errors'); selectTab('log'); renderLog(); } }));
 }
 
-/** Grand total for the period, plus the subtotal of whatever is ticked. */
+/** Grand total for the period, the subtotal of whatever is ticked, and delete tools. */
 function refreshTotals() {
     if (!totalsBox) return;
     const all = periodEntries();
     const mine = all.filter(e => picked.has(e.id));
-    const clear = mine.length ? el('button', {
-        class: 'menu_button cl-mini', text: '선택 해제',
-        onclick: () => { picked.clear(); renderLog(); },
-    }) : null;
     totalsBox.replaceChildren(
         el('div', { class: 'cl-total-line' },
-            el('b', { text: `${periodLabel()} 전체 합계: ` }),
+            el('b', { text: `${periodLabel()} 합계: ` }),
             document.createTextNode(sumText(sumByUnit(all)))),
         el('div', { class: `cl-total-line${mine.length ? ' cl-total-sel' : ' cl-note'}` },
-            el('b', { text: '선택 합계: ' }),
-            document.createTextNode(mine.length ? sumText(sumByUnit(mine)) : '아래 표에서 체크한 것만 따로 더해요.'),
-            clear ? document.createTextNode(' ') : null,
-            clear));
+            el('b', { text: '체크한 것만: ' }),
+            document.createTextNode(mine.length ? sumText(sumByUnit(mine)) : '표에서 체크하면 그것만 따로 더하고, 지울 수도 있어요.')),
+        el('div', { class: 'cl-row' },
+            mine.length ? el('button', { class: 'menu_button cl-mini', text: '체크 해제', onclick: () => { picked.clear(); renderLog(); } }) : null,
+            mine.length ? el('button', { class: 'menu_button cl-mini', text: `체크한 ${mine.length}건 지우기`, onclick: () => askDelete(mine.length, `체크한 ${mine.length}건`, e => picked.has(e.id)) }) : null,
+            all.length ? el('button', { class: 'menu_button cl-mini', text: `${periodLabel()} 기록 지우기`, onclick: () => askDelete(all.length, `${periodLabel()} 기록 ${all.length}건`, e => inPeriod(e.t)) }) : null));
+}
+
+const DELETE_NOTE = '잔액·오늘/이번 달 사용액·모아보기 합계는 그대로 남아요. 지운 기록은 표에서 사라지고, 캐시 진단·보낸 곳 지정·콘솔 보정 비교에는 더 쓸 수 없어요.';
+
+async function askDelete(n, what, pred) {
+    if (!n) return;
+    if (!await ctx().Popup.show.confirm('기록 지우기', `${what}을 사용 기록에서 지울까요? ${DELETE_NOTE}`)) return;
+    const done = deleteEntries(pred);
+    toastr.success(`${done}건을 지웠어요. 합계와 잔액은 그대로예요.`, '크레딧 장부');
 }
 
 function renderLog() {
@@ -3387,7 +3564,6 @@ function renderLogInner() {
     refreshTotals();
 
     if (logView === 'errors') { renderErrorLog(box); return; }
-    if (logView !== 'cancel') box.append(renderOriginSummary());
 
     let inRange = periodEntries();
     if (logView === 'cancel') inRange = inRange.filter(e => e.cancel);
@@ -3407,51 +3583,205 @@ function renderLogInner() {
     });
 
     const today = dayKey();
-    const tbl = el('table', { class: 'cl-table' },
-        el('tr', {}, el('th', { class: 'cl-pick' }, allBox),
-            ...['시간', '지갑', '사용처', '모델', '입력/출력'].map(h => el('th', { text: h })),
-            el('th', {}, '캐시 ', helpBtn('?')),
-            el('th', { text: '비용' })));
+    const multiWallet = new Set(allRows.map(e => e.w)).size > 1;
+    const tbl = el('table', { class: 'cl-table cl-log' },
+        el('tr', {}, el('th', { class: 'cl-pick c-pick' }, allBox),
+            el('th', { class: 'c-time', text: '시간' }),
+            el('th', { class: 'c-orig', text: '사용처' }),
+            el('th', { class: 'c-model', text: '모델' }),
+            el('th', { class: 'c-tok', text: '입력/출력' }),
+            el('th', { class: 'c-cache' }, '캐시 ', helpBtn('?')),
+            el('th', { class: 'c-cost', text: '비용' })));
     for (const e of allRows) {
-        if (e.err) { tbl.append(errorRow(e, today)); continue; }
+        if (e.err) { tbl.append(errorRow(e, today, multiWallet)); continue; }
         const w = S.wallets.find(x => x.id === e.w);
-        const tok = `${fmtTok(e.in)} / ${fmtTok(e.out + (e.think || 0))}${e.think ? ` (생각 ${fmtTok(e.think)})` : ''}${e.est ? ' ≈' : ''}`;
-        const addBtn = !w ? el('button', {
-            class: 'menu_button cl-mini', text: '지갑 만들기',
-            onclick: () => openEditor(null, e.host ? { type: 'newapi', url: `https://${e.host}/v1` } : { type: ({ vertexai: 'vertex', makersuite: 'gemini', deepseek: 'deepseek' })[e.src] || 'manual' }),
-        }) : null;
-        const d = new Date(e.t);
-        const time = (dayKey(e.t) === today ? '' : `${d.getMonth() + 1}/${d.getDate()} `) + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const tok = `${fmtTok(e.in)}/${fmtTok(e.out + (e.think || 0))}${e.est ? ' ≈' : ''}`;
         const cb = el('input', { type: 'checkbox' });
         cb.checked = picked.has(e.id);
         // Only the totals change, so the table is left alone to keep scroll position.
         cb.addEventListener('change', () => {
             if (cb.checked) picked.add(e.id); else picked.delete(e.id);
-            tr.className = cb.checked ? 'cl-picked' : '';
+            tr.classList.toggle('cl-picked', cb.checked);
             refreshTotals();
         });
         const tr = el('tr', { class: cb.checked ? 'cl-picked' : '' },
-            el('td', { class: 'cl-pick' }, cb),
-            el('td', { text: time, class: 'cl-nowrap' }),
-            el('td', {}, w ? document.createTextNode(w.name) : el('span', { class: 'cl-warn-text', text: e.host ? maskHost(e.host) : e.src }), addBtn),
-            el('td', {}, document.createTextNode(originText(e, { ...S, showModel: false }) || '—'), ' ',
-                el('button', {
-                    class: `menu_button cl-mini${isUnknown(e) ? ' cl-who' : ''}`,
-                    text: isUnknown(e) ? '누구? ✎' : '✎',
-                    title: '보낸 확장 지정하기',
-                    onclick: () => labelEntry(e),
-                })),
-            el('td', { text: e.model, class: 'cl-model' }),
-            el('td', { text: tok }),
-            el('td', { class: 'cl-mini-cell' }, cacheBadge(e)),
-            el('td', { text: entryCostText(e, w) }));
+            el('td', { class: 'cl-pick c-pick' }, cb),
+            el('td', { class: 'c-time', text: timeText(e.t, today) }),
+            el('td', { class: 'c-orig' }, ...originCell(e, w, multiWallet)),
+            el('td', { class: 'c-model', text: e.model || '—', title: e.model || '' }),
+            el('td', { class: 'c-tok', text: tok, title: `입력 ${e.in || 0} / 출력 ${e.out || 0}${e.think ? ` / 생각 ${e.think}` : ''}${e.cached ? ` / 캐시 ${e.cached}` : ''} 토큰${e.est ? ' (추정)' : ''}` }),
+            el('td', { class: 'c-cache' }, cacheBadge(e)),
+            el('td', { class: 'c-cost', text: entryCostText(e, w) }));
         tbl.append(tr);
     }
     const more = inRange.length > allRows.length ? ` (${inRange.length}건 중 최근 ${allRows.length}건만 표시)` : '';
-    box.append(el('div', { class: 'cl-scroll' }, tbl),
-        el('div', { class: 'cl-note', text: `≈ 표시는 응답에 토큰 수가 없어서 실리태번 토큰 계산기로 추정한 값이에요 (생각 토큰은 빠져요).${more}` }),
+    box.append(el('div', { class: 'cl-card cl-log-card' }, tbl),
+        el('div', { class: 'cl-note', text: `≈ 표시는 응답에 토큰 수가 없어서 실리태번 토큰 계산기로 추정한 값이에요 (생각 토큰은 빠져요). 숫자 위에 마우스를 올리면 자세히 보여요.${more}` }),
         el('div', { class: 'cl-note' }, '캐시: 🟢 = 입력 중 캐시로 읽힌 비율, ⚪ = 안 걸림, ? = 알 수 없음. ', helpBtn('캐시 설명 보기')));
 }
+
+/** "Where from": chat on the first line, sender · kind (· wallet) on the second. */
+function originCell(e, w, multiWallet) {
+    const sub = [];
+    if (S.showExt) sub.push(extLabel(e));
+    if (S.showGen && e.gen) sub.push(e.direct ? '🌐 외부 직접 호출' : (GEN_TYPES[e.gen] || e.gen));
+    if (e.cancel) sub.push(e.cancel === 'early' ? '⛔ 답 오기 전 취소' : '⛔ 중간에 멈춤');
+    if (multiWallet || !w) sub.push(w ? `💳 ${w.name}` : `💳 지갑 없음 (${e.host ? maskHost(e.host) : e.src})`);
+    const line1 = S.showChat && e.chat ? `💬 ${e.chat}` : (sub.shift() || '—');
+    const kids = [
+        el('div', { class: 'cl-o1', text: line1, title: line1 }),
+        sub.length ? el('div', { class: 'cl-o2', text: sub.join(' · '), title: sub.join(' · ') }) : null,
+    ];
+    if (!e.err) {
+        const tools = el('div', { class: 'cl-o3' },
+            el('button', {
+                class: `menu_button cl-mini${isUnknown(e) ? ' cl-who' : ' cl-quiet'}`,
+                text: isUnknown(e) ? '누구? ✎' : '✎',
+                title: '보낸 확장 지정하기',
+                onclick: () => labelEntry(e),
+            }),
+            !w ? el('button', {
+                class: 'menu_button cl-mini', text: '지갑 만들기',
+                onclick: () => openEditor(null, e.host ? { type: 'newapi', url: `https://${e.host}/v1` } : { type: ({ vertexai: 'vertex', makersuite: 'gemini', deepseek: 'deepseek' })[e.src] || 'manual' }),
+            }) : null);
+        kids.push(tools);
+    }
+    return kids;
+}
+
+// ------------------------------------------------------------ per-key view// ------------------------------------------------------------ summary ("모아보기")
+//
+// Totals over any period, from the log plus the archive of removed records,
+// grouped by one or two of: sender, chat, model, wallet, kind, month, day.
+
+const SUM_DIMS = [['ext', '보낸 곳 (확장)'], ['chat', '채팅'], ['model', '모델'], ['wallet', '지갑'], ['gen', '생성 종류'], ['month', '월별'], ['day', '날짜별']];
+let sumOpt = { by1: 'ext', by2: 'chat', wallet: 'all' };
+try { sumOpt = { ...sumOpt, ...JSON.parse(localStorage.getItem('cl_sum') || '{}') }; } catch { /* */ }
+
+/** Every record and archived day total in the period, as uniform rows. */
+function summaryRows() {
+    const { from, to } = periodRange();
+    const inR = (day) => (!from || day >= from) && (!to || day <= to);
+    const out = [];
+    const wById = new Map(S.wallets.map(w => [w.id, w]));
+    for (const e of S.entries) {
+        const day = dayKey(e.t);
+        if (!inR(day)) continue;
+        const w = wById.get(e.w);
+        const v = entryValue(e);
+        out.push({
+            day, w: e.w || '', wname: w?.name || '', o: e, chat: e.chat || '', model: e.model || '',
+            n: 1, cost: v ?? 0, unk: v === null ? 1 : 0, in: e.in || 0, out: (e.out || 0) + (e.think || 0),
+            unit: w ? walletUnit(w) : '$', rate: w ? rateOf(w) : 1,
+        });
+    }
+    const a = S.archive;
+    if (a?.days) {
+        for (const [day, rows] of Object.entries(a.days)) {
+            if (!inR(day)) continue;
+            for (const r of rows) {
+                const wid = a.names[r[0]] || '';
+                const w = wById.get(wid);
+                const snap = a.wallets?.[wid];
+                out.push({
+                    day, w: wid, wname: w?.name || snap?.name || '', o: parseOrigin(a.names[r[1]]), chat: a.names[r[2]] || '', model: a.names[r[3]] || '',
+                    n: r[4], cost: r[5], unk: r[6], in: r[7], out: r[8],
+                    unit: w ? walletUnit(w) : snap?.unit || '$', rate: w ? rateOf(w) : snap?.rate || 1,
+                });
+            }
+        }
+    }
+    return out;
+}
+
+function dimLabel(r, dim) {
+    switch (dim) {
+        case 'ext': return extLabel(r.o);
+        case 'chat': return r.chat || '(채팅 밖)';
+        case 'model': return r.model || '?';
+        case 'wallet': return r.wname || '지갑 없음';
+        case 'gen': return r.o.direct ? '외부 직접 호출' : (GEN_TYPES[r.o.gen] || '알 수 없음');
+        case 'month': return r.day.slice(0, 7);
+        case 'day': return r.day;
+        default: return '';
+    }
+}
+
+function groupRows(rows, dim) {
+    const m = new Map();
+    for (const r of rows) {
+        const label = dimLabel(r, dim);
+        let g = m.get(label);
+        if (!g) m.set(label, g = { label, n: 0, unk: 0, usd: 0, in: 0, out: 0, byUnit: new Map(), rows: [] });
+        g.n += r.n;
+        g.unk += r.unk;
+        g.in += r.in;
+        g.out += r.out;
+        g.usd += r.cost / (r.rate || 1);
+        g.byUnit.set(r.unit, (g.byUnit.get(r.unit) || 0) + r.cost);
+        g.rows.push(r);
+    }
+    const list = [...m.values()];
+    if (dim === 'none') return list;
+    if (dim === 'day' || dim === 'month') list.sort((x, y) => y.label.localeCompare(x.label));
+    else list.sort((x, y) => y.usd - x.usd || y.n - x.n);
+    return list;
+}
+
+const unitsText = (byUnit) => [...byUnit.entries()].map(([u, v]) => fmt(v, u)).join(' · ') || fmt(0);
+
+function sumLine(g, total, sub = false) {
+    const pct = total > 0 ? Math.round(g.usd / total * 100) : 0;
+    return el('div', { class: `cl-sumrow${sub ? ' cl-sumrow-sub' : ''}` },
+        el('span', { class: 'cl-sl', text: g.label, title: g.label }),
+        el('span', { class: 'cl-sn', text: `${g.n.toLocaleString()}회${g.unk ? ` (금액 모름 ${g.unk})` : ''}` }),
+        el('span', { class: 'cl-sv', text: unitsText(g.byUnit) }),
+        el('span', { class: 'cl-sp', text: `${pct}%` }),
+        el('div', { class: 'cl-sbar' }, el('i', { style: `width:${Math.max(pct, g.usd > 0 ? 1 : 0)}%` })));
+}
+
+function renderSum() {
+    const box = document.getElementById('cl_sum');
+    if (!box) return;
+    const keep = () => { try { localStorage.setItem('cl_sum', JSON.stringify(sumOpt)); } catch { /* */ } renderSum(); };
+    const dimSel = (key, withNone) => {
+        const sel = el('select', { class: 'text_pole cl-cur' },
+            ...(withNone ? [['none', '없음']] : []).concat(SUM_DIMS).map(([v, t]) => el('option', { value: v, text: t, selected: sumOpt[key] === v })));
+        sel.addEventListener('change', () => { sumOpt[key] = sel.value; keep(); });
+        return sel;
+    };
+    const wSel = el('select', { class: 'text_pole cl-cur' },
+        el('option', { value: 'all', text: '모든 지갑', selected: sumOpt.wallet === 'all' }),
+        ...S.wallets.map(w => el('option', { value: w.id, text: w.name, selected: sumOpt.wallet === w.id })));
+    wSel.addEventListener('change', () => { sumOpt.wallet = wSel.value; keep(); });
+
+    let rows = summaryRows();
+    if (sumOpt.wallet !== 'all') rows = rows.filter(r => r.w === sumOpt.wallet);
+    const all = groupRows(rows, 'none')[0] || { n: 0, unk: 0, usd: 0, in: 0, out: 0, byUnit: new Map() };
+
+    box.replaceChildren(el('div', { class: 'cl-card' },
+        periodBar(renderSum),
+        el('div', { class: 'cl-row' }, el('b', { text: '묶기' }), dimSel('by1'), el('span', { text: '→ 그 안에서' }), dimSel('by2', true), wSel),
+        el('div', { class: 'cl-total-line' }, el('b', { text: `${periodLabel()} 합계: ` }),
+            `${unitsText(all.byUnit)} · ${all.n.toLocaleString()}회 · 토큰 입력 ${fmtTok(all.in)} / 출력 ${fmtTok(all.out)}${all.unk ? ` · 금액 모름 ${all.unk}회` : ''}`)));
+
+    if (!rows.length) {
+        box.append(el('div', { class: 'cl-note', text: `${periodLabel()} 기록이 없어요.` }));
+        return;
+    }
+    const groups = groupRows(rows, sumOpt.by1);
+    const list = el('div', { class: 'cl-card cl-sumlist' });
+    const by2 = sumOpt.by2 !== 'none' && sumOpt.by2 !== sumOpt.by1 ? sumOpt.by2 : null;
+    for (const g of groups) {
+        if (!by2) { list.append(sumLine(g, all.usd)); continue; }
+        const subs = groupRows(g.rows, by2);
+        const det = el('details', { class: 'cl-sumdet' }, el('summary', {}, sumLine(g, all.usd)));
+        for (const sg of subs) det.append(sumLine(sg, g.usd, true));
+        list.append(det);
+    }
+    box.append(list, el('div', { class: 'cl-note', text: '사용 기록을 지우거나 오래돼서 밀려난 기록도 하루 단위 합계로 남아서 여기 계속 포함돼요. 그래서 "전체"로 고르면 장부를 쓴 뒤 전부가 나와요. 비율(%)은 금액 기준이에요. 줄을 누르면 안쪽 묶음이 펼쳐져요.' }));
+}
+
 // ------------------------------------------------------------ per-key view
 
 const SRC_NAMES = { vertexai: 'Vertex', makersuite: 'AI Studio', deepseek: 'DeepSeek', custom: '사용자 지정', openai: 'OpenAI', claude: 'Claude', openrouter: 'OpenRouter', textgen: '텍스트 생성', direct: '외부 직접 호출' };
@@ -3761,10 +4091,41 @@ function renderPrices() {
     box.append(list);
 }
 
+function renderDataBox() {
+    const box = document.getElementById('cl_data');
+    if (!box) return;
+    const days = Object.keys(S.archive?.days || {}).length;
+    const where = dataState === 'file' ? `서버 파일 (user/files/${DATA_FILE})${dataBytes ? ` · 약 ${Math.max(1, Math.round(dataBytes / 1024))}KB` : ''}`
+        : dataState === 'loading' ? '불러오는 중…' : '설정 파일(settings.json) — 파일 저장을 쓸 수 없어서 예전 방식으로 보관 중';
+    box.replaceChildren(
+        el('div', { class: 'cl-sub', text: `사용 기록 ${S.entries.length}건 (최대 ${MAX_ENTRIES}건, 넘치면 오래된 것부터 합계로 옮겨요) · 오류 ${S.errors.length}건 · 합계로 남은 날 ${days}일` }),
+        el('div', { class: 'cl-sub', text: `보관 위치: ${where}` }),
+        el('div', { class: 'cl-row' },
+            el('button', { class: 'menu_button', text: '사용 기록 비우기', title: '표의 기록만 지우고 잔액·모아보기 합계는 남겨요', onclick: async () => {
+                if (!await ctx().Popup.show.confirm('사용 기록 비우기', `사용 기록 ${S.entries.length}건과 오류 기록을 모두 지울까요? ${DELETE_NOTE}`)) return;
+                S.errors = [];
+                const n = deleteEntries(() => true);
+                save(); renderAll();
+                toastr.success(`${n}건을 지웠어요. 합계와 잔액은 그대로예요.`, '크레딧 장부');
+            } }),
+            el('button', { class: 'menu_button', text: '모아보기 합계까지 초기화', title: '기록과 모아보기 합계를 모두 지워요. 잔액은 그대로예요.', onclick: async () => {
+                if (!await ctx().Popup.show.confirm('모아보기 합계까지 초기화', '사용 기록, 오류 기록, 모아보기 합계를 모두 처음부터 다시 셀까요? 지갑과 남은 잔액은 그대로예요. 지갑 카드의 "누적 사용액"은 지갑 편집에서 따로 0부터 다시 셀 수 있어요. 되돌릴 수 없어요.')) return;
+                archiveEntries(S.entries); // keeps balances right
+                S.entries = [];
+                S.errors = [];
+                S.archive = emptyArchive();
+                S.logHole = Date.now();
+                picked.clear();
+                cacheSnips.clear();
+                save(); renderAll();
+                toastr.success('처음부터 다시 세요. 잔액은 그대로예요.', '크레딧 장부');
+            } })));
+}
+
 /** Phones: wide tables (5+ columns) turn into stacked cards; each cell gets its column name. */
 function labelTables(root) {
     if (!root) return;
-    for (const t of root.querySelectorAll('table.cl-table:not(.cl-resp)')) {
+    for (const t of root.querySelectorAll('table.cl-table:not(.cl-resp):not(.cl-log)')) {
         const head = t.rows[0];
         if (!head || head.cells.length < 5 || ![...head.cells].every(c => c.tagName === 'TH')) continue;
         const names = [...head.cells].map(c => c.textContent.replace(/\s*\?$/, '').trim());
@@ -3785,6 +4146,8 @@ function renderAll() {
         // Heavier views: only while their tab is open.
         if (windowPopup && currentTab === 'keys') renderKeys();
         if (windowPopup && currentTab === 'cache') renderCacheLab();
+        if (windowPopup && currentTab === 'sum') renderSum();
+        if (windowPopup && currentTab === 'diag') renderDataBox();
         labelTables(document.querySelector('.cl-window'));
     } catch (e) {
         console.warn('[credit-ledger] render failed', e);
@@ -3819,6 +4182,8 @@ function mountPanel() {
 (function init() {
     try {
         S = settings();
+        loadData().catch(() => { dataState = 'legacy'; });
+        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && dataTimer) writeData(); });
         // Requests left "checking…" by an earlier session will never get a lookup now.
         for (const w of S.wallets) settlePending(w, PENDING_STALE_MS);
         installFetchHook();
