@@ -70,6 +70,7 @@ const defaultSettings = Object.freeze({
     budgetMonth: 0,
     budgetFlags: {},
     theme: 'st',
+    logCols: ['wallet', 'tok', 'cache', 'cost'],
     themeCustom: { bg: '#1e2127', fg: '#e4e6ea', accent: '#7aa7d9' },
 });
 
@@ -3501,18 +3502,6 @@ function renderErrorLog(box) {
     box.append(el('div', { class: 'cl-card' }, el('div', { class: 'cl-scroll' }, tbl)));
 }
 
-function errorRow(e, today, multiWallet) {
-    const w = S.wallets.find(x => x.id === e.w);
-    return el('tr', { class: 'cl-err-row' },
-        el('td', { class: 'cl-pick c-pick' }),
-        el('td', { class: 'c-time', text: timeText(e.t, today) }),
-        el('td', { class: 'c-orig' }, ...originCell(e, w, multiWallet)),
-        el('td', { class: 'c-model', text: e.model || '—', title: e.model || '' }),
-        el('td', { class: 'c-tok', text: '—' }),
-        el('td', { class: 'c-cache', text: '—' }),
-        el('td', { class: 'c-cost cl-err-cell', text: `⚠️ ${errLabel(e.err)}`, title: `${(ERR_KINDS[e.err] || ERR_KINDS.other)[1]}${e.msg ? `\n${e.msg}` : ''}` }));
-}
-
 /** Wallet card line: failed requests in the period (no charge). */
 function errorLine(w) {
     const list = periodErrors().filter(e => e.w === w.id);
@@ -3583,73 +3572,139 @@ function renderLogInner() {
     });
 
     const today = dayKey();
-    const multiWallet = new Set(allRows.map(e => e.w)).size > 1;
+    const cols = logCols();
     const tbl = el('table', { class: 'cl-table cl-log' },
         el('tr', {}, el('th', { class: 'cl-pick c-pick' }, allBox),
-            el('th', { class: 'c-time', text: '시간' }),
-            el('th', { class: 'c-orig', text: '사용처' }),
-            el('th', { class: 'c-model', text: '모델' }),
-            el('th', { class: 'c-tok', text: '입력/출력' }),
-            el('th', { class: 'c-cache' }, '캐시 ', helpBtn('?')),
-            el('th', { class: 'c-cost', text: '비용' })));
+            ...cols.map(k => el('th', { class: LOG_COLS[k].cls }, ...(k === 'cache' ? ['캐시 ', helpBtn('?')] : [LOG_COLS[k].head || LOG_COLS[k].label])))));
     for (const e of allRows) {
-        if (e.err) { tbl.append(errorRow(e, today, multiWallet)); continue; }
         const w = S.wallets.find(x => x.id === e.w);
-        const tok = `${fmtTok(e.in)}/${fmtTok(e.out + (e.think || 0))}${e.est ? ' ≈' : ''}`;
-        const cb = el('input', { type: 'checkbox' });
-        cb.checked = picked.has(e.id);
-        // Only the totals change, so the table is left alone to keep scroll position.
-        cb.addEventListener('change', () => {
-            if (cb.checked) picked.add(e.id); else picked.delete(e.id);
-            tr.classList.toggle('cl-picked', cb.checked);
-            refreshTotals();
-        });
-        const tr = el('tr', { class: cb.checked ? 'cl-picked' : '' },
+        let cb = null;
+        if (!e.err) {
+            cb = el('input', { type: 'checkbox' });
+            cb.checked = picked.has(e.id);
+            // Only the totals change, so the table is left alone to keep scroll position.
+            cb.addEventListener('change', () => {
+                if (cb.checked) picked.add(e.id); else picked.delete(e.id);
+                tr.classList.toggle('cl-picked', cb.checked);
+                refreshTotals();
+            });
+        }
+        const tr = el('tr', { class: `cl-logrow${e.err ? ' cl-err-row' : ''}${cb?.checked ? ' cl-picked' : ''}`, title: '눌러서 자세히 보기' },
             el('td', { class: 'cl-pick c-pick' }, cb),
-            el('td', { class: 'c-time', text: timeText(e.t, today) }),
-            el('td', { class: 'c-orig' }, ...originCell(e, w, multiWallet)),
-            el('td', { class: 'c-model', text: e.model || '—', title: e.model || '' }),
-            el('td', { class: 'c-tok', text: tok, title: `입력 ${e.in || 0} / 출력 ${e.out || 0}${e.think ? ` / 생각 ${e.think}` : ''}${e.cached ? ` / 캐시 ${e.cached}` : ''} 토큰${e.est ? ' (추정)' : ''}` }),
-            el('td', { class: 'c-cache' }, cacheBadge(e)),
-            el('td', { class: 'c-cost', text: entryCostText(e, w) }));
-        tbl.append(tr);
+            ...cols.map(k => LOG_COLS[k].cell(e, w, today)));
+        const detail = el('tr', { class: 'cl-detail' }, el('td', { colspan: String(cols.length + 1) }, entryDetail(e, w)));
+        detail.hidden = !openRows.has(e.id);
+        tr.classList.toggle('cl-open', !detail.hidden);
+        tr.addEventListener('click', (ev) => {
+            if (ev.target.closest('input, button, a, select')) return;
+            detail.hidden = !detail.hidden;
+            tr.classList.toggle('cl-open', !detail.hidden);
+            if (detail.hidden) openRows.delete(e.id); else openRows.add(e.id);
+        });
+        tbl.append(tr, detail);
     }
     const more = inRange.length > allRows.length ? ` (${inRange.length}건 중 최근 ${allRows.length}건만 표시)` : '';
-    box.append(el('div', { class: 'cl-card cl-log-card' }, tbl),
-        el('div', { class: 'cl-note', text: `≈ 표시는 응답에 토큰 수가 없어서 실리태번 토큰 계산기로 추정한 값이에요 (생각 토큰은 빠져요). 숫자 위에 마우스를 올리면 자세히 보여요.${more}` }),
+    box.append(
+        el('div', { class: 'cl-row cl-log-tools' },
+            el('span', { class: 'cl-note', text: '줄을 누르면 시간·사용처·모델이 펼쳐져요.' }),
+            el('button', { class: 'menu_button cl-mini', text: '⚙ 보일 칸 고르기', onclick: () => pickLogCols() })),
+        el('div', { class: 'cl-card cl-log-card' }, tbl),
+        el('div', { class: 'cl-note', text: `≈ 표시는 응답에 토큰 수가 없어서 실리태번 토큰 계산기로 추정한 값이에요 (생각 토큰은 빠져요).${more}` }),
         el('div', { class: 'cl-note' }, '캐시: 🟢 = 입력 중 캐시로 읽힌 비율, ⚪ = 안 걸림, ? = 알 수 없음. ', helpBtn('캐시 설명 보기')));
 }
 
-/** "Where from": chat on the first line, sender · kind (· wallet) on the second. */
-function originCell(e, w, multiWallet) {
-    const sub = [];
-    if (S.showExt) sub.push(extLabel(e));
-    if (S.showGen && e.gen) sub.push(e.direct ? '🌐 외부 직접 호출' : (GEN_TYPES[e.gen] || e.gen));
-    if (e.cancel) sub.push(e.cancel === 'early' ? '⛔ 답 오기 전 취소' : '⛔ 중간에 멈춤');
-    if (multiWallet || !w) sub.push(w ? `💳 ${w.name}` : `💳 지갑 없음 (${e.host ? maskHost(e.host) : e.src})`);
-    const line1 = S.showChat && e.chat ? `💬 ${e.chat}` : (sub.shift() || '—');
-    const kids = [
-        el('div', { class: 'cl-o1', text: line1, title: line1 }),
-        sub.length ? el('div', { class: 'cl-o2', text: sub.join(' · '), title: sub.join(' · ') }) : null,
-    ];
-    if (!e.err) {
-        const tools = el('div', { class: 'cl-o3' },
-            el('button', {
-                class: `menu_button cl-mini${isUnknown(e) ? ' cl-who' : ' cl-quiet'}`,
-                text: isUnknown(e) ? '누구? ✎' : '✎',
-                title: '보낸 확장 지정하기',
-                onclick: () => labelEntry(e),
-            }),
-            !w ? el('button', {
-                class: 'menu_button cl-mini', text: '지갑 만들기',
-                onclick: () => openEditor(null, e.host ? { type: 'newapi', url: `https://${e.host}/v1` } : { type: ({ vertexai: 'vertex', makersuite: 'gemini', deepseek: 'deepseek' })[e.src] || 'manual' }),
-            }) : null);
-        kids.push(tools);
-    }
-    return kids;
+/** Rows opened to show details (kept across re-renders). */
+const openRows = new Set();
+
+const walletText = (e, w) => w ? w.name : `지갑 없음 (${e.host ? maskHost(e.host) : e.src || '?'})`;
+const tokText = (e) => `${fmtTok(e.in)}/${fmtTok(e.out)}${e.think ? `(${fmtTok(e.think)})` : ''}${e.est ? '≈' : ''}`;
+
+function shortOrigin(e) {
+    if (S.showChat && e.chat) return `💬 ${e.chat}`;
+    return extLabel(e);
 }
 
-// ------------------------------------------------------------ per-key view// ------------------------------------------------------------ summary ("모아보기")
+const LOG_COLS = {
+    time: { label: '시간', cls: 'c-time', cell: (e, w, today) => el('td', { class: 'c-time', text: timeText(e.t, today) }) },
+    wallet: { label: '지갑', cls: 'c-wallet c-flex', cell: (e, w) => el('td', { class: `c-wallet c-flex${w ? '' : ' cl-warn-text'}`, text: walletText(e, w) }) },
+    orig: { label: '사용처', cls: 'c-orig c-flex', cell: (e) => el('td', { class: `c-orig c-flex${isUnknown(e) ? ' cl-warn-text' : ''}`, text: shortOrigin(e) }) },
+    model: { label: '모델', cls: 'c-model c-flex', cell: (e) => el('td', { class: 'c-model c-flex', text: e.model || '—' }) },
+    tok: { label: '입력/출력(생각)', head: '입력/출력(생각)', cls: 'c-tok', cell: (e) => el('td', { class: 'c-tok', text: e.err ? '—' : tokText(e) }) },
+    cache: { label: '캐시', cls: 'c-cache', cell: (e) => el('td', { class: 'c-cache' }, e.err ? '—' : cacheBadge(e)) },
+    cost: { label: '비용', cls: 'c-cost', cell: (e, w) => e.err
+        ? el('td', { class: 'c-cost cl-err-cell', text: `⚠️ ${errLabel(e.err).replace(/ \(.*\)$/, '')}` })
+        : el('td', { class: 'c-cost', text: entryCostText(e, w).replace(' (추정)', '≈') }) },
+};
+
+function logCols() {
+    const list = (Array.isArray(S.logCols) ? S.logCols : []).filter(k => LOG_COLS[k]);
+    return list.length ? list : ['wallet', 'tok', 'cache', 'cost'];
+}
+
+/** What a row shows when tapped. */
+function entryDetail(e, w) {
+    const d = new Date(e.t);
+    const lines = [
+        ['시간', d.toLocaleString([], { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })],
+        ['사용처', originText(e, { ...S, showChat: true, showExt: true, showGen: true, showModel: false }) || '—'],
+        ['모델', e.model || '—'],
+        ['지갑', walletText(e, w)],
+    ];
+    if (e.err) {
+        lines.push(['오류', `${errLabel(e.err)} — ${(ERR_KINDS[e.err] || ERR_KINDS.other)[1]}`]);
+        if (e.msg) lines.push(['내용', e.msg]);
+    } else {
+        lines.push(['토큰', `입력 ${(e.in || 0).toLocaleString()}${e.cached ? ` (캐시 ${(e.cached).toLocaleString()})` : ''} · 출력 ${(e.out || 0).toLocaleString()}${e.think ? ` · 생각 ${e.think.toLocaleString()}` : ''}${e.est ? ' · 추정값' : ''}`]);
+        lines.push(['비용', entryCostText(e, w)]);
+    }
+    const tools = e.err ? null : el('div', { class: 'cl-row' },
+        el('button', { class: `menu_button cl-mini${isUnknown(e) ? ' cl-who' : ''}`, text: isUnknown(e) ? '누구? ✎ 보낸 곳 지정' : '✎ 보낸 곳 고치기', onclick: () => labelEntry(e) }),
+        !e.est && e.cancel !== 'early' ? el('button', { class: 'menu_button cl-mini', text: e.cached > 0 ? '캐시 자세히' : '캐시 왜 안 됐지?', onclick: () => showCacheDiagnosis(e) }) : null,
+        !w ? el('button', {
+            class: 'menu_button cl-mini', text: '지갑 만들기',
+            onclick: () => openEditor(null, e.host ? { type: 'newapi', url: `https://${e.host}/v1` } : { type: ({ vertexai: 'vertex', makersuite: 'gemini', deepseek: 'deepseek' })[e.src] || 'manual' }),
+        }) : null);
+    return el('div', { class: 'cl-detail-box' },
+        el('dl', {}, ...lines.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
+        tools);
+}
+
+async function pickLogCols() {
+    const { Popup, POPUP_TYPE } = ctx();
+    let order = [...logCols(), ...Object.keys(LOG_COLS).filter(k => !logCols().includes(k))];
+    const on = new Set(logCols());
+    const list = el('div', { class: 'cl-colpick' });
+    const draw = () => {
+        list.replaceChildren(...order.map((k, i) => {
+            const cb = el('input', { type: 'checkbox' });
+            cb.checked = on.has(k);
+            cb.addEventListener('change', () => { if (cb.checked) on.add(k); else on.delete(k); });
+            const move = (d) => { const j = i + d; if (j < 0 || j >= order.length) return; [order[i], order[j]] = [order[j], order[i]]; draw(); };
+            return el('div', { class: 'cl-colpick-row' },
+                el('label', { class: 'checkbox_label' }, cb, ` ${LOG_COLS[k].label}`),
+                el('button', { type: 'button', class: 'menu_button cl-mini', text: '▲', title: '앞으로', disabled: i === 0, onclick: () => move(-1) }),
+                el('button', { type: 'button', class: 'menu_button cl-mini', text: '▼', title: '뒤로', disabled: i === order.length - 1, onclick: () => move(1) }));
+        }));
+    };
+    draw();
+    const box = el('div', { class: 'cl-root cl-help' },
+        el('h4', { text: '사용 기록에 보일 칸' }),
+        el('div', { class: 'cl-note', text: '체크한 칸만 위에서부터 왼쪽→오른쪽 순서로 보여요. 안 보이는 내용은 줄을 누르면 펼쳐져요. 칸이 많으면 좁은 화면에서 글자가 잘려요(…).' }),
+        list,
+        el('div', { class: 'cl-row' }, el('button', { type: 'button', class: 'menu_button cl-mini', text: '기본값으로', onclick: () => {
+            order = ['wallet', 'tok', 'cache', 'cost', 'time', 'orig', 'model'];
+            on.clear(); ['wallet', 'tok', 'cache', 'cost'].forEach(k => on.add(k)); draw();
+        } })));
+    const ok = await themedPopup(new Popup(box, POPUP_TYPE.CONFIRM, '', { okButton: '저장', cancelButton: '취소' })).show();
+    if (!ok) return;
+    const chosen = order.filter(k => on.has(k));
+    if (!chosen.length) { toastr.warning('한 칸 이상은 골라주세요.'); return; }
+    S.logCols = chosen;
+    save();
+    renderLog();
+}
+
+// ------------------------------------------------------------ summary ("모아보기")
 //
 // Totals over any period, from the log plus the archive of removed records,
 // grouped by one or two of: sender, chat, model, wallet, kind, month, day.
