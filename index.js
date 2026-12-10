@@ -1958,6 +1958,8 @@ const WINDOW_HTML = `
   <button class="menu_button cl-tab" data-tab="diag">진단·설정</button>
 </div>
 <section data-pane="wallets">
+  <div id="cl_wallets" class="cl-grid"></div>
+  <div id="cl_budget"></div>
   <div class="cl-row">
     <button id="cl_import" class="menu_button">＋ 연결 프로필에서 한 번에 가져오기</button>
     <button id="cl_add_current" class="menu_button">＋ 지금 연결된 API로 추가</button>
@@ -1965,8 +1967,6 @@ const WINDOW_HTML = `
     <button id="cl_add" class="menu_button">＋ 직접 추가</button>
   </div>
   <div id="cl_editor" class="cl-editor" hidden></div>
-  <div id="cl_budget"></div>
-  <div id="cl_wallets" class="cl-grid"></div>
 </section>
 <section data-pane="links" hidden>
   <div class="cl-note">같은 Vertex라도 <b>계정이 다르면 지갑을 따로</b> 만들고, 여기서 키와 주소를 각 지갑(그룹)에 묶어주세요. "기본"으로 두면 그 종류의 기본 지갑(키가 하나도 안 묶인 지갑)으로 들어가요. 묶은 뒤에 보내는 채팅부터 그 지갑에서 빠져요.</div>
@@ -2390,7 +2390,13 @@ function renderWallets() {
     const box = document.getElementById('cl_wallets');
     if (!box) return;
     box.replaceChildren();
-    box.append(el('div', { class: 'cl-card' }, periodBar(renderAll)));
+    const hs = budgetSpend();
+    const hcur = S.budgetCur || '₩';
+    box.append(el('div', { class: 'cl-card cl-hero' },
+        el('div', { class: 'cl-hero-label', text: '이번 달 사용' }),
+        el('div', { class: 'cl-hero-num', text: fmt(hs.month, hcur) }),
+        el('div', { class: 'cl-sub', text: `오늘 ${fmt(hs.today, hcur)} · 지갑 ${S.wallets.length}개 합계` }),
+        periodBar(renderAll)));
     if (!S.wallets.length) {
         box.append(el('div', { class: 'cl-note', text: '아직 지갑이 없어요. "지금 연결된 API로 추가"를 누르면 편해요.' }));
     }
@@ -3626,10 +3632,10 @@ function shortOrigin(e) {
 
 const LOG_COLS = {
     time: { label: '시간', cls: 'c-time', cell: (e, w, today) => el('td', { class: 'c-time', text: timeText(e.t, today) }) },
-    wallet: { label: '지갑', cls: 'c-wallet c-flex', cell: (e, w) => el('td', { class: `c-wallet c-flex${w ? '' : ' cl-warn-text'}`, text: walletText(e, w) }) },
+    wallet: { label: '지갑', cls: 'c-wallet', cell: (e, w) => el('td', { class: `c-wallet${w ? '' : ' cl-warn-text'}`, text: w ? w.name : '없음', title: walletText(e, w) }) },
     orig: { label: '사용처', cls: 'c-orig c-flex', cell: (e) => el('td', { class: `c-orig c-flex${isUnknown(e) ? ' cl-warn-text' : ''}`, text: shortOrigin(e) }) },
     model: { label: '모델', cls: 'c-model c-flex', cell: (e) => el('td', { class: 'c-model c-flex', text: e.model || '—' }) },
-    tok: { label: '입력/출력(생각)', head: '입력/출력(생각)', cls: 'c-tok', cell: (e) => el('td', { class: 'c-tok', text: e.err ? '—' : tokText(e) }) },
+    tok: { label: '입력/출력(생각)', head: '입력/출력(생각)', cls: 'c-tok c-flex', cell: (e) => el('td', { class: 'c-tok c-flex', text: e.err ? '—' : tokText(e) }) },
     cache: { label: '캐시', cls: 'c-cache', cell: (e) => el('td', { class: 'c-cache' }, e.err ? '—' : cacheBadge(e)) },
     cost: { label: '비용', cls: 'c-cost', cell: (e, w) => e.err
         ? el('td', { class: 'c-cost cl-err-cell', text: `⚠️ ${errLabel(e.err).replace(/ \(.*\)$/, '')}` })
@@ -3710,7 +3716,7 @@ async function pickLogCols() {
 // grouped by one or two of: sender, chat, model, wallet, kind, month, day.
 
 const SUM_DIMS = [['ext', '보낸 곳 (확장)'], ['chat', '채팅'], ['model', '모델'], ['wallet', '지갑'], ['gen', '생성 종류'], ['month', '월별'], ['day', '날짜별']];
-let sumOpt = { by1: 'ext', by2: 'chat', wallet: 'all' };
+let sumOpt = { by1: 'ext', by2: 'chat', wallet: 'all', view: 'list' };
 try { sumOpt = { ...sumOpt, ...JSON.parse(localStorage.getItem('cl_sum') || '{}') }; } catch { /* */ }
 
 /** Every record and archived day total in the period, as uniform rows. */
@@ -3817,6 +3823,10 @@ function renderSum() {
     box.replaceChildren(el('div', { class: 'cl-card' },
         periodBar(renderSum),
         el('div', { class: 'cl-row' }, el('b', { text: '묶기' }), dimSel('by1'), el('span', { text: '→ 그 안에서' }), dimSel('by2', true), wSel),
+        el('div', { class: 'cl-seg' }, ...[['list', '☰ 목록'], ['donut', '◔ 원형 그래프']].map(([v, t]) => el('button', {
+            type: 'button', class: `cl-seg-btn${(sumOpt.view || 'list') === v ? ' cl-seg-on' : ''}`, text: t,
+            onclick: () => { sumOpt.view = v; keep(); },
+        }))),
         el('div', { class: 'cl-total-line' }, el('b', { text: `${periodLabel()} 합계: ` }),
             `${unitsText(all.byUnit)} · ${all.n.toLocaleString()}회 · 토큰 입력 ${fmtTok(all.in)} / 출력 ${fmtTok(all.out)}${all.unk ? ` · 금액 모름 ${all.unk}회` : ''}`)));
 
@@ -3825,6 +3835,7 @@ function renderSum() {
         return;
     }
     const groups = groupRows(rows, sumOpt.by1);
+    if (sumOpt.view === 'donut') { box.append(donutCard(groups, all), el('div', { class: 'cl-note', text: '지운 기록과 밀려난 기록도 하루 단위 합계로 포함돼요. 비율은 금액(달러 환산) 기준이고, 6위 아래는 "기타"로 묶었어요.' })); return; }
     const list = el('div', { class: 'cl-card cl-sumlist' });
     const by2 = sumOpt.by2 !== 'none' && sumOpt.by2 !== sumOpt.by1 ? sumOpt.by2 : null;
     for (const g of groups) {
@@ -3835,6 +3846,77 @@ function renderSum() {
         list.append(det);
     }
     box.append(list, el('div', { class: 'cl-note', text: '사용 기록을 지우거나 오래돼서 밀려난 기록도 하루 단위 합계로 남아서 여기 계속 포함돼요. 그래서 "전체"로 고르면 장부를 쓴 뒤 전부가 나와요. 비율(%)은 금액 기준이에요. 줄을 누르면 안쪽 묶음이 펼쳐져요.' }));
+}
+
+// Categorical slots, fixed order (validated set); "기타" is always neutral gray.
+const DONUT_COLORS = {
+    light: ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#6a4ce2'],
+    dark: ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#9887ef'],
+};
+const DONUT_OTHER = { light: '#a3a3a3', dark: '#6b6b6b' };
+const DONUT_MAX = 6;
+
+function isDarkSurface() {
+    const node = windowPopup?.dlg || document.body;
+    const c = getComputedStyle(node).color.match(/\d+(\.\d+)?/g)?.map(Number) || [0, 0, 0];
+    // Light text means a dark background.
+    return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) > 140;
+}
+
+function donutCard(groups, all) {
+    const mode = isDarkSurface() ? 'dark' : 'light';
+    const pos = groups.filter(g => g.usd > 0);
+    let parts = pos.slice(0, DONUT_MAX).map((g, i) => ({ g, color: DONUT_COLORS[mode][i] }));
+    const rest = pos.slice(DONUT_MAX);
+    if (rest.length) {
+        const o = { label: `기타 ${rest.length}개`, n: 0, unk: 0, usd: 0, byUnit: new Map() };
+        for (const g of rest) {
+            o.n += g.n; o.unk += g.unk; o.usd += g.usd;
+            for (const [u, v] of g.byUnit) o.byUnit.set(u, (o.byUnit.get(u) || 0) + v);
+        }
+        parts.push({ g: o, color: DONUT_OTHER[mode] });
+    }
+    const total = parts.reduce((a, p) => a + p.g.usd, 0);
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 120 120');
+    svg.setAttribute('class', 'cl-donut');
+    svg.setAttribute('role', 'img');
+    const R = 46, W = 16, C = 2 * Math.PI * R;
+    const ring = document.createElementNS(NS, 'circle');
+    Object.entries({ cx: 60, cy: 60, r: R, fill: 'none', class: 'cl-donut-track', 'stroke-width': W }).forEach(([k, v]) => ring.setAttribute(k, v));
+    svg.append(ring);
+    // A 2px surface gap between slices; tiny slices keep at least a sliver.
+    const GAP = parts.length > 1 ? 1.6 : 0;
+    let at = 0;
+    for (const p of parts) {
+        const len = total > 0 ? p.g.usd / total * C : 0;
+        const seg = document.createElementNS(NS, 'circle');
+        const draw = Math.max(len - GAP, Math.min(len, 0.8));
+        Object.entries({
+            cx: 60, cy: 60, r: R, fill: 'none', stroke: p.color, 'stroke-width': W,
+            'stroke-dasharray': `${draw} ${C - draw}`, 'stroke-dashoffset': String(-at), transform: 'rotate(-90 60 60)', class: 'cl-donut-seg',
+        }).forEach(([k, v]) => seg.setAttribute(k, v));
+        const t = document.createElementNS(NS, 'title');
+        t.textContent = `${p.g.label} · ${unitsText(p.g.byUnit)} · ${total > 0 ? Math.round(p.g.usd / total * 100) : 0}% · ${p.g.n.toLocaleString()}회`;
+        seg.append(t);
+        svg.append(seg);
+        at += len;
+    }
+    svg.setAttribute('aria-label', parts.map(p => `${p.g.label} ${total > 0 ? Math.round(p.g.usd / total * 100) : 0}%`).join(', '));
+    const center = el('div', { class: 'cl-donut-center' },
+        el('div', { class: 'cl-donut-k', text: periodLabel() }),
+        el('div', { class: 'cl-donut-v', text: unitsText(all.byUnit) }),
+        el('div', { class: 'cl-donut-k', text: `${all.n.toLocaleString()}회` }));
+    const legend = el('div', { class: 'cl-legend' }, ...parts.map(p => el('div', { class: 'cl-legend-row', title: p.g.label },
+        el('i', { class: 'cl-swatch', style: `background:${p.color}` }),
+        el('span', { class: 'cl-legend-name', text: p.g.label }),
+        el('span', { class: 'cl-legend-val', text: unitsText(p.g.byUnit) }),
+        el('span', { class: 'cl-legend-pct', text: `${total > 0 ? Math.round(p.g.usd / total * 100) : 0}%` }))));
+    if (!parts.length) legend.append(el('div', { class: 'cl-note', text: '금액이 있는 기록이 없어요.' }));
+    const zero = groups.filter(g => !(g.usd > 0)).length;
+    if (zero) legend.append(el('div', { class: 'cl-note', text: `금액 0 또는 모름: ${zero}개 묶음 (그래프에 안 나와요)` }));
+    return el('div', { class: 'cl-card cl-donut-card' }, el('div', { class: 'cl-donut-box' }, svg, center), legend);
 }
 
 // ------------------------------------------------------------ per-key view
