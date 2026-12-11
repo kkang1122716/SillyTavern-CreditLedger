@@ -3489,7 +3489,7 @@ function errorSummary(list) {
 }
 
 function renderErrorLog(box) {
-    const list = periodErrors();
+    const list = filtered(periodErrors());
     box.append(errorSummary(list));
     if (!list.length) return;
     const today = dayKey();
@@ -3518,13 +3518,115 @@ function errorLine(w) {
 }
 
 /** Grand total for the period, the subtotal of whatever is ticked, and delete tools. */
+// ------------------------------------------------------------ log filter
+// Every condition must hold (they stack). Kept per device.
+
+const LOG_FILTER_DIMS = [
+    ['wallet', '지갑', (e) => S.wallets.find(x => x.id === e.w)?.name || '(지갑 없음)'],
+    ['chat', '채팅', (e) => e.chat || '(채팅 없음)'],
+    ['ext', '확장 (보낸 곳)', (e) => extLabel(e)],
+    ['gen', '생성 종류', (e) => e.direct ? '외부 API 직접 호출' : (GEN_TYPES[e.gen] || e.gen || '(이전 기록)')],
+    ['model', '모델', (e) => e.model || '(모름)'],
+    ['status', '결과', (e) => e.err ? `오류 · ${errLabel(e.err).replace(/ \(.*\)$/, '')}` : e.cancel === 'early' ? '취소 (답 오기 전)' : e.cancel ? '취소 (중간에 멈춤)' : '정상'],
+    ['cache', '캐시', (e) => e.err ? '(오류)' : e.cancel === 'early' ? '(답 전 취소)' : e.est ? '알 수 없음' : e.cached > 0 ? '🟢 적중' : '⚪ 안 걸림'],
+    ['think', '생각 토큰', (e) => e.err ? '(오류)' : e.think > 0 ? '있음' : '없음'],
+    ['est', '토큰 값', (e) => e.err ? '(오류)' : e.est ? '≈ 추정값' : '실제값'],
+];
+const LOG_FILTER_RANGES = [
+    ['cost', '비용', (e) => e.err ? null : entryValue(e)],
+    ['in', '입력 토큰', (e) => e.err ? null : (e.in || 0)],
+    ['out', '출력 토큰', (e) => e.err ? null : (e.out || 0)],
+    ['cached', '캐시 토큰', (e) => e.err ? null : (e.cached || 0)],
+];
+let logFilter = { sel: {}, min: {}, max: {}, q: '' };
+try { logFilter = { ...logFilter, ...JSON.parse(localStorage.getItem('cl_log_filter') || '{}') }; } catch { /* */ }
+let filterOpen = false;
+const saveLogFilter = () => { try { localStorage.setItem('cl_log_filter', JSON.stringify(logFilter)); } catch { /* */ } };
+const numOk = (v) => v !== '' && v !== null && v !== undefined && Number.isFinite(Number(v));
+
+function filterCount() {
+    let n = Object.values(logFilter.sel || {}).filter(v => v).length;
+    for (const [k] of LOG_FILTER_RANGES) n += (numOk(logFilter.min?.[k]) ? 1 : 0) + (numOk(logFilter.max?.[k]) ? 1 : 0);
+    if ((logFilter.q || '').trim()) n++;
+    return n;
+}
+
+function matchLog(e, skip = null) {
+    for (const [k, , f] of LOG_FILTER_DIMS) {
+        if (k === skip) continue;
+        const want = logFilter.sel?.[k];
+        if (want && f(e) !== want) return false;
+    }
+    for (const [k, , f] of LOG_FILTER_RANGES) {
+        const lo = logFilter.min?.[k], hi = logFilter.max?.[k];
+        if (!numOk(lo) && !numOk(hi)) continue;
+        const v = f(e);
+        if (v === null || !Number.isFinite(v)) return false;
+        if (numOk(lo) && v < Number(lo)) return false;
+        if (numOk(hi) && v > Number(hi)) return false;
+    }
+    const q = (logFilter.q || '').trim().toLowerCase();
+    if (q) {
+        const w = S.wallets.find(x => x.id === e.w);
+        const hay = [fullOrigin(e), e.model, w?.name, e.msg, e.err ? errLabel(e.err) : ''].join(' ').toLowerCase();
+        if (!q.split(/\s+/).every(t => hay.includes(t))) return false;
+    }
+    return true;
+}
+
+const filtered = (list) => filterCount() ? list.filter(matchLog) : list;
+
+/** The filter panel; option lists come from the rows the current period/view shows. */
+function filterCard(base) {
+    const n = filterCount();
+    const change = () => { saveLogFilter(); picked.clear(); renderLog(); };
+    const grid = el('div', { class: 'cl-filter-grid' });
+    for (const [k, label, f] of LOG_FILTER_DIMS) {
+        const counts = new Map();
+        // Counts respect the other filters, so each number is what you'd get by picking it.
+        for (const e of base) { if (!matchLog(e, k)) continue; const v = f(e); counts.set(v, (counts.get(v) || 0) + 1); }
+        const cur = logFilter.sel?.[k] || '';
+        if (cur && !counts.has(cur)) counts.set(cur, 0);
+        const sel = el('select', { class: `text_pole${cur ? ' cl-filter-on' : ''}` },
+            el('option', { value: '', text: '전체' }),
+            ...[...counts.entries()].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])))
+                .map(([v, c]) => el('option', { value: v, text: `${v} (${c})`, selected: v === cur })));
+        sel.addEventListener('change', () => { logFilter.sel = { ...logFilter.sel, [k]: sel.value }; change(); });
+        grid.append(el('label', { class: 'cl-filter-item' }, el('span', { text: label }), sel));
+    }
+    for (const [k, label] of LOG_FILTER_RANGES) {
+        const mk = (side, ph) => {
+            const v = logFilter[side]?.[k];
+            const inp = el('input', { type: 'number', step: 'any', min: '0', class: `text_pole${numOk(v) ? ' cl-filter-on' : ''}`, placeholder: ph, value: numOk(v) ? String(v) : '' });
+            inp.addEventListener('change', () => { logFilter[side] = { ...(logFilter[side] || {}), [k]: inp.value === '' ? '' : Number(inp.value) }; change(); });
+            return inp;
+        };
+        grid.append(el('label', { class: 'cl-filter-item' }, el('span', { text: `${label} 범위` }),
+            el('div', { class: 'cl-filter-range' }, mk('min', '이상'), el('span', { text: '~' }), mk('max', '이하'))));
+    }
+    const q = el('input', { type: 'search', class: `text_pole${(logFilter.q || '').trim() ? ' cl-filter-on' : ''}`, placeholder: '채팅·확장·모델·지갑·오류 내용에서 찾기 (띄어 쓰면 모두 포함)', value: logFilter.q || '' });
+    q.addEventListener('change', () => { logFilter.q = q.value; change(); });
+    const det = el('details', { class: 'cl-card cl-filter' },
+        el('summary', {},
+            el('b', { text: '🔍 필터' }),
+            el('span', { class: n ? 'cl-filter-badge' : 'cl-sub', text: n ? `${n}개 적용 중 · 모두 맞는 것만` : '눌러서 열기 · 여러 개 걸면 모두 맞는 것만 나와요' }),
+            n ? el('button', { type: 'button', class: 'menu_button cl-mini', text: '필터 모두 풀기', onclick: (ev) => { ev.preventDefault(); logFilter = { sel: {}, min: {}, max: {}, q: '' }; change(); } }) : null),
+        el('label', { class: 'cl-filter-item cl-filter-q' }, el('span', { text: '검색' }), q),
+        grid,
+        el('div', { class: 'cl-note', text: '비용 범위는 그 기록의 지갑 화폐 기준이에요 ($ 지갑이면 달러, ₩ 지갑이면 원). 목록 옆 숫자는 다른 필터까지 걸었을 때 그걸 고르면 나오는 건수예요.' }));
+    det.open = filterOpen || n > 0;
+    det.addEventListener('toggle', () => { filterOpen = det.open; });
+    return det;
+}
+
 function refreshTotals() {
     if (!totalsBox) return;
-    const all = periodEntries();
+    const fOn = filterCount() > 0;
+    const all = filtered(periodEntries());
     const mine = all.filter(e => picked.has(e.id));
     totalsBox.replaceChildren(
         el('div', { class: 'cl-total-line' },
-            el('b', { text: `${periodLabel()} 합계: ` }),
+            el('b', { text: `${periodLabel()}${fOn ? ' 필터 결과' : ''} 합계: ` }),
             document.createTextNode(sumText(sumByUnit(all)))),
         el('div', { class: `cl-total-line${mine.length ? ' cl-total-sel' : ' cl-note'}` },
             el('b', { text: '체크한 것만: ' }),
@@ -3532,7 +3634,9 @@ function refreshTotals() {
         el('div', { class: 'cl-row' },
             mine.length ? el('button', { class: 'menu_button cl-mini', text: '체크 해제', onclick: () => { picked.clear(); renderLog(); } }) : null,
             mine.length ? el('button', { class: 'menu_button cl-mini', text: `체크한 ${mine.length}건 지우기`, onclick: () => askDelete(mine.length, `체크한 ${mine.length}건`, e => picked.has(e.id)) }) : null,
-            all.length ? el('button', { class: 'menu_button cl-mini', text: `${periodLabel()} 기록 지우기`, onclick: () => askDelete(all.length, `${periodLabel()} 기록 ${all.length}건`, e => inPeriod(e.t)) }) : null));
+            all.length ? el('button', { class: 'menu_button cl-mini', text: fOn ? `필터에 맞는 ${all.length}건 지우기` : `${periodLabel()} 기록 지우기`, onclick: () => fOn
+                ? askDelete(all.length, `${periodLabel()} 중 필터에 맞는 기록 ${all.length}건`, e => inPeriod(e.t) && matchLog(e))
+                : askDelete(all.length, `${periodLabel()} 기록 ${all.length}건`, e => inPeriod(e.t)) }) : null));
 }
 
 const DELETE_NOTE = '잔액·오늘/이번 달 사용액·모아보기 합계는 그대로 남아요. 지운 기록은 표에서 사라지고, 캐시 진단·보낸 곳 지정·콘솔 보정 비교에는 더 쓸 수 없어요.';
@@ -3558,15 +3662,18 @@ function renderLogInner() {
     box.append(el('div', { class: 'cl-card' }, periodBar(renderLog), logViewBar(), totalsBox));
     refreshTotals();
 
-    if (logView === 'errors') { renderErrorLog(box); return; }
+    if (logView === 'errors') { box.append(filterCard(periodErrors())); renderErrorLog(box); return; }
 
     let inRange = periodEntries();
     if (logView === 'cancel') inRange = inRange.filter(e => e.cancel);
     if (logView === 'all') inRange = [...inRange, ...periodErrors()].sort((a, b) => a.t - b.t);
+    box.append(filterCard(inRange));
+    const before = inRange.length;
+    inRange = filtered(inRange);
     const allRows = inRange.slice(-LOG_ROWS).reverse();
     const rows = allRows.filter(e => !e.err);
     if (!allRows.length) {
-        box.append(el('div', { class: 'cl-note', text: logView === 'cancel' ? `${periodLabel()} 취소한 요청이 없어요.` : `${periodLabel()} 기록이 없어요.` }));
+        box.append(el('div', { class: 'cl-note', text: before && filterCount() ? `필터에 맞는 기록이 없어요. (${periodLabel()} ${before}건 중 0건)` : logView === 'cancel' ? `${periodLabel()} 취소한 요청이 없어요.` : `${periodLabel()} 기록이 없어요.` }));
         return;
     }
 
@@ -3614,7 +3721,7 @@ function renderLogInner() {
         });
         tbl.append(tr, detail);
     }
-    const more = inRange.length > allRows.length ? ` (${inRange.length}건 중 최근 ${allRows.length}건만 표시)` : '';
+    const more = (inRange.length > allRows.length ? ` (${inRange.length}건 중 최근 ${allRows.length}건만 표시)` : '') + (filterCount() ? ` 필터: ${before}건 중 ${inRange.length}건.` : '');
     box.append(
         el('div', { class: 'cl-row cl-log-tools' },
             el('span', { class: 'cl-note', text: '줄을 누르면 시간·사용처·모델이 펼쳐져요.' }),
